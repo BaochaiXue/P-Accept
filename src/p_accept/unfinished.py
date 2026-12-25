@@ -19,6 +19,26 @@ class MaskingError(ValueError):
     """The requested comparison cannot be prepared from the visible text."""
 
 
+def probability_notice(*, zh: bool = False) -> str:
+    """Keep the same qualification next to the estimate in every report."""
+    if zh:
+        return "仅供参考，未针对未完稿校准"
+    return "For reference only · not calibrated for unfinished drafts"
+
+
+def is_unfinished_report(
+    calibration: dict[str, Any], audit: dict[str, Any] | None, review_mode: str | None = None,
+) -> bool:
+    """Recognize both legacy rank-only reports and new draft estimates."""
+    return (
+        review_mode == "unfinished"
+        or isinstance((audit or {}).get("unfinished"), dict)
+        or calibration.get("reason") == "unfinished"
+        or calibration.get("reference_only") is True
+        or calibration.get("status") == "reference_only"
+    )
+
+
 # PDF extraction can attach a superscript seed count to XX (e.g. "8.58 ± XX1").
 # Exclude embedded strings and explanatory legends.
 _PENDING = re.compile(

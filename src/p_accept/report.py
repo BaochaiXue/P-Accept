@@ -14,6 +14,17 @@ from p_accept.oral import ordinal
 from p_accept.protocol import PEER_SOURCE_LABELS, format_peer_provenance
 from p_accept.ranking import DIMENSIONS, DIMENSIONS_V2, DirectPairwiseResult
 from p_accept.rubric import V41_PROMPT_VERSION
+from p_accept.unfinished import is_unfinished_report, probability_notice
+
+
+ZH_DIM_LABELS = {
+    "novelty": "创新性",
+    "methodology": "方法严谨度",
+    "experiments": "实验充分度",
+    "clarity": "表达清晰度",
+    "veto_resistance": "抗拒稿韧性",
+    "overall": "综合评价",
+}
 
 
 def _unicode_bar(frac: float, width: int = 12) -> str:
@@ -136,8 +147,16 @@ def _anchor_ranks(ref_ordered_keys: Any, anchor_keys: Any) -> str:
     return " / ".join(f"#{n}" for n in sorted(ordered.index(k) + 1 for k in anchor_keys))
 
 
+def unfinished_probability(p_accept: float | None, *, zh: bool = False) -> str:
+    """Keep the caveat next to the recorded Stage D value, including an explicit zero."""
+    if p_accept is None:
+        return ""
+    label = "录用概率" if zh else "P(Accept)"
+    return f"{label} {p_accept:.1%} · {probability_notice(zh=zh)}"
+
+
 def unfinished_summary(mask: dict[str, Any], *, zh: bool = False) -> str:
-    """Explain the counterfactual and its coverage without implying a probability."""
+    """Explain the assumptions and the coverage of result masking."""
     cand = mask["candidate"]
     count = f"{cand['placeholders']}/{cand['result_slots']}" if cand["result_slots"] else "N/A"
     target = f"{mask['target_ratio']:.1%}"
@@ -148,13 +167,14 @@ def unfinished_summary(mask: dict[str, Any], *, zh: bool = False) -> str:
         return (
             "所有论文均按未完稿评审。XX 代表未知结果，依赖这些结果的成功叙述只是假设。\n"
             f"本稿 XX 占 {count}，对照稿目标为 {target}，合计实际占 {pooled}。\n"
-            "排名仅反映这一假设下的相对位置，无法预测录用概率。"
+            "估计未计入待跑实验失败的风险，实际结果可能改变排名。"
         )
     return (
         "All papers are reviewed as unfinished drafts. XX denotes unknown results. "
         "Claims of success that rely on them are hypotheses. "
         f"XX covers {count} detected results in the draft. The target per peer is {target}, "
-        f"with {pooled} covered across all peers. These ranks cannot predict acceptance."
+        f"with {pooled} covered across all peers. The risk of pending experiments failing "
+        "is not modeled. Actual results may change these ranks."
     )
 
 
@@ -244,24 +264,34 @@ def format_report_markdown(
     venue_noise_info: tuple[float | None, float | None] = (None, None),
     protocol_audit: dict[str, Any] | None = None,
     oral_comparison: dict[str, Any] | None = None,
+    lang: str = "en",
 ) -> str:
     """Render an easy-to-scan Markdown report with positioning badge, gauge, and actionable feedback."""
-    if protocol_audit and protocol_audit.get("unfinished"):
+    if is_unfinished_report(cal_pred, protocol_audit):
+        if not protocol_audit or not protocol_audit.get("unfinished"):
+            raise ValueError("Unfinished reports need the masking audit to render a conditional comparison.")
+        zh = lang == "zh"
+        reference = unfinished_probability(cal_pred.get("p_accept"), zh=zh)
+        heading = "未完稿对比" if zh else "Unfinished draft comparison"
+        summary = unfinished_summary(protocol_audit["unfinished"], zh=zh)
+        count = rank_res.k_refs + 1
         lines = [
-            f"# P-Accept · Unfinished draft comparison — {candidate_name}", "",
-            f"> {unfinished_summary(protocol_audit['unfinished'])}", "",
+            f"# P-Accept · {heading} — {candidate_name}", "",
+            *([f"> **{reference}**", ""] if reference else []),
+            *(f"> {line}" for line in summary.splitlines()), "",
             f"**{venue}** · {', '.join(ensemble_models or [rank_res.model])}", "",
-            f"| Dimension | Peer percentile | Mean rank of {rank_res.k_refs + 1} |",
+            (f"| 维度 | 同行百分位 | 平均名次（共 {count} 篇） |" if zh else
+             f"| Dimension | Peer percentile | Mean rank of {count} |"),
             "| :--- | ---: | ---: |",
         ]
         for dim in DIMENSIONS_V2:
             if dim in rank_res.dim_percentiles:
                 lines.append(
-                    f"| {dim.replace('_', ' ').title()} | {rank_res.dim_percentiles[dim]:.1%} "
+                    f"| {ZH_DIM_LABELS[dim] if zh else dim.replace('_', ' ').title()} | {rank_res.dim_percentiles[dim]:.1%} "
                     f"| {rank_res.dim_mean_ranks[dim]:.2f} |"
                 )
         for title, rows in unfinished_sections(
-            protocol_audit, cand_dossier, vars(rank_res), vars(pairwise_res) if pairwise_res else None,
+            protocol_audit, cand_dossier, vars(rank_res), vars(pairwise_res) if pairwise_res else None, zh=zh,
         ):
             lines.extend(["", f"## {title}", "", *(f"- {row}" for row in rows)])
         return "\n".join(lines) + "\n"

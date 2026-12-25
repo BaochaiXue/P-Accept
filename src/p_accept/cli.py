@@ -129,7 +129,7 @@ from p_accept.protocol import (
 )
 from p_accept.report import format_report_markdown
 from p_accept.resources import bundled_path
-from p_accept.unfinished import MaskingError, UnfinishedReview, result_coverage
+from p_accept.unfinished import MaskingError, UnfinishedReview, probability_notice, result_coverage
 from p_accept.rubric import (
     V41_PROMPT_VERSION,
     reconcile_v41_fatal_flaw_severity,
@@ -1533,6 +1533,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
 
     cand_path = Path(args.candidate)
     cand = _load_candidate(cand_path)
+    notice = ""
     if unfinished is not None:
         # Fail before downloading a cohort when the manuscript has no usable
         # placeholders. Recompute with the equalized budget during blinding.
@@ -1542,7 +1543,8 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         except MaskingError as exc:
             print(exc, file=sys.stderr)
             return 2
-        print("[Unfinished] Conditional peer ranking only. Vision limited to eligible method diagrams.")
+        notice = probability_notice(zh=getattr(args, "lang", "en") == "zh")
+        print(f"[Unfinished] P(Accept) · {notice}. Vision limited to eligible method diagrams.")
     ref_selection = getattr(args, "ref_selection", "topic_matched")
     prior_yr = int(getattr(args, "ref_year", None) or ((args.year - 1) if args.year else 2025))
     required_k = max(min_k_req, eff_k) if not override_reason else max(3, eff_k)
@@ -1715,29 +1717,26 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         if m_info["tier"] == "unverified":
             print(f"[0/4] Sanity Check notice: {m_info['reason']}.")
 
-    if unfinished is None:
-        default_w = DEFAULT_WEIGHTS_V41_LW_JSON
-        weights_path = Path(args.weights) if args.weights else default_w
-        if not weights_path.exists():
-            print(f"Calibration weights not found at {weights_path}. Run calibration first.", file=sys.stderr)
-            return 1
-        if getattr(args, "pairwise_weights", None) and not Path(args.pairwise_weights).exists():
-            print(f"Pairwise calibration weights not found at {args.pairwise_weights}.", file=sys.stderr)
-            return 1
-        cal = load_calibrator(weights_path)
-        if not override_reason and (
-            isinstance(cal, MonotoneBordaCalibrator) or tuple(cal.feature_names) != V41_FEATURE_COLUMNS
-        ):
-            print(
-                "Disabled review route: non-v4_1 listwise calibrator requires explicit '--allow-nonstandard-protocol' approval.",
-                file=sys.stderr,
-            )
-            return 2
-        yaml_pi, noise_v, n_rev = lookup_venue_params(args.venue, year=args.year, warn=args.accept_rate is None)
-        pi_v = float(args.accept_rate) if args.accept_rate is not None else yaml_pi
-        if getattr(args, "no_noise_scaling", False):
-            noise_v, n_rev = None, None
-    else:
+    default_w = DEFAULT_WEIGHTS_V41_LW_JSON
+    weights_path = Path(args.weights) if args.weights else default_w
+    if not weights_path.exists():
+        print(f"Calibration weights not found at {weights_path}. Run calibration first.", file=sys.stderr)
+        return 1
+    if getattr(args, "pairwise_weights", None) and not Path(args.pairwise_weights).exists():
+        print(f"Pairwise calibration weights not found at {args.pairwise_weights}.", file=sys.stderr)
+        return 1
+    cal = load_calibrator(weights_path)
+    if not override_reason and (
+        isinstance(cal, MonotoneBordaCalibrator) or tuple(cal.feature_names) != V41_FEATURE_COLUMNS
+    ):
+        print(
+            "Disabled review route: non-v4_1 listwise calibrator requires explicit '--allow-nonstandard-protocol' approval.",
+            file=sys.stderr,
+        )
+        return 2
+    yaml_pi, noise_v, n_rev = lookup_venue_params(args.venue, year=args.year, warn=args.accept_rate is None)
+    pi_v = float(args.accept_rate) if args.accept_rate is not None else yaml_pi
+    if getattr(args, "no_noise_scaling", False):
         noise_v, n_rev = None, None
 
     is_host_subagent_run = any(_is_host_subagent_spec(m) for m in models_to_run)
@@ -1811,29 +1810,33 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         )
         return 2
 
-    if unfinished is None:
-        progress.emit_stage("stage_d", "running", "Computing calibrated P(Accept) and positioning verdict")
-        cal_pred, recency_offset = _score_stage_d(
-            cal,
-            primary_rank=primary_rank,
-            per_model_results=per_model_results,
-            pairwise_res=pairwise_res,
-            pi_v=pi_v,
-            noise_v=noise_v,
-            n_rev=n_rev,
-            n_refs=len(refs),
-            args=args,
-            prompt_ver=prompt_ver,
-            ref_year=prior_yr,
-        )
-        progress.emit_stage(
-            "stage_d",
-            "completed",
-            f"P(Accept) = {float(cal_pred.get('p_accept', 0.0)) * 100:.1f}%",
-        )
-    else:
-        progress.emit_stage("stage_d", "skipped", "Unfinished comparison has no calibrated probability")
-        cal_pred = {"status": "not_calibrated", "reason": "unfinished"}
+    progress.emit_stage(
+        "stage_d", "running",
+        f"Computing P(Accept) · {notice}" if notice else "Computing calibrated P(Accept) and positioning verdict",
+    )
+    cal_pred, recency_offset = _score_stage_d(
+        cal,
+        primary_rank=primary_rank,
+        per_model_results=per_model_results,
+        pairwise_res=pairwise_res,
+        pi_v=pi_v,
+        noise_v=noise_v,
+        n_rev=n_rev,
+        n_refs=len(refs),
+        args=args,
+        prompt_ver=prompt_ver,
+        ref_year=prior_yr,
+    )
+    if unfinished is not None:
+        # Use the same numerical model, but its decision thresholds were
+        # validated on completed manuscripts with unmasked results.
+        cal_pred.pop("positioning", None)
+        cal_pred.pop("bayes_decision", None)
+        cal_pred.update(status="reference_only", reason="unfinished", reference_only=True, notice=notice)
+    probability_message = f"P(Accept) = {float(cal_pred['p_accept']):.1%}"
+    if notice:
+        probability_message += f" · {notice}"
+    progress.emit_stage("stage_d", "completed", probability_message)
 
     actual_vision_used = bool(
         use_vision
@@ -1885,7 +1888,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         independent_dims=use_indep,
         pairwise=pairwise_res is not None,
         bidirectional_pairwise=bool(pairwise_res is not None and not getattr(args, "no_swap_pairwise", False)),
-        noise_scaling=unfinished is None and not getattr(args, "no_noise_scaling", False),
+        noise_scaling=not getattr(args, "no_noise_scaling", False),
         blinding_audit_passed=True,
         pool_audit=pool_audit,
         offline_isolation_mode="host_subagent" if is_host_subagent_run else "hard_sandbox",
@@ -1923,7 +1926,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
                 cal_pred["positioning"], oral_comparison
             )
     else:
-        progress.emit_stage("stage_2", "skipped", "No acceptance threshold for unfinished comparisons")
+        progress.emit_stage("stage_2", "skipped", "Stage 2 disabled for reference-only draft estimates")
         oral_comparison = {"status": "unfinished"}
         if short_draft:
             unfinished.audit["warnings"].append(
@@ -1956,6 +1959,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         venue_noise_info=(noise_v, n_rev),
         protocol_audit=protocol_receipt,
         oral_comparison=oral_comparison,
+        lang=getattr(args, "lang", "en"),
     )
     payload: dict[str, Any] = {
         "candidate": str(cand_path),
@@ -2500,7 +2504,7 @@ def _add_unfinished_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--unfinished", action="store_true",
         help="Treat all papers as unfinished. Match XX coverage, keep only method diagrams, "
-             "and compare ranks without forecasting acceptance.",
+             "and show P(Accept) for reference only (not calibrated for unfinished drafts).",
     )
     parser.add_argument(
         "--mask-ratio", type=ratio, metavar="FRACTION",

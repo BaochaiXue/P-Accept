@@ -601,11 +601,7 @@ function buildVenueRefPoolField(otherPreset) {
 // Hidden controls must not inject stale protocol overrides into a draft review.
 function effectiveForm() {
   const f = state.form;
-  if (!f.unfinished) return f;
-  return {
-    ...f, acceptRate: "", pairwiseAlpha: 0.35, noiseScaling: true,
-    oral: true, oralK: "", oralAwards: 3, recencyOffset: "",
-  };
+  return f.unfinished ? { ...f, oral: false, oralK: "", oralAwards: 3 } : f;
 }
 
 function buildEvalRequest({ allowProtocol = null, allowWeak = null } = {}) {
@@ -678,6 +674,8 @@ function buildCliPreviewString() {
   if (!f.vision) parts.push("--no-vision");
   if (!f.pairwise) parts.push("--no-pairwise");
   if (!f.swapPairwise) parts.push("--no-swap-pairwise");
+  if (Number(f.pairwiseAlpha) !== 0.35) parts.push("--pairwise-alpha", String(f.pairwiseAlpha));
+  if (f.recencyOffset !== "") parts.push("--recency-offset", String(f.recencyOffset));
   if (!f.noiseScaling) parts.push("--no-noise-scaling");
   if (!f.oral) parts.push("--no-oral");
   if (f.oralK !== "") parts.push("--oral-k", String(f.oralK));
@@ -1237,7 +1235,7 @@ function buildDiagnosticSummary() {
     lines.push(
       `Report Venue: ${p.venue || ""} ${p.year || ""} (ref ${p.ref_venue || p.venue || ""} ${p.ref_year || ""})`.trim(),
       isUnfinished(p)
-        ? `Unfinished draft | Overall percentile: ${fmtPct(p.ranking?.dim_percentiles?.overall)}`
+        ? [t("unfinishedMode"), draftProbability(p), `${t("overallPercentile")} ${fmtPct(p.ranking?.dim_percentiles?.overall)}`].filter(Boolean).join(" | ")
         : `Verdict: ${pos.label || pos.tier_key || "N/A"} | P(Accept): ${fmtPct(cal.p_accept, 1)} | Single-Shot: ${fmtPct(cal.p_single_shot, 1)}`,
       `Pipeline: ${p.pipeline || "N/A"} | Evaluator: ${p.ranking?.model || "N/A"}`,
     );
@@ -1515,6 +1513,7 @@ function buildManuscriptSection() {
     ]),
     state.form.unfinished ? el("div", { class: "field", style: "margin-top:8px;" }, [
       el("div", { class: "field-hint", text: t("unfinishedHint") }),
+      el("strong", { class: "field-hint", text: `${t("draftProbabilityLabel")} · ${t("draftProbabilityNote")}` }),
       el("label", { for: "inp-mask-ratio", text: t("maskRatioLabel") }),
       el("input", {
         id: "inp-mask-ratio", type: "number", min: "0", max: "1", step: "any",
@@ -1597,7 +1596,7 @@ function buildVenueSection() {
       }),
     ]) : null,
     buildVenueRefPoolField(otherPreset),
-    !state.form.unfinished && el("div", { class: "field" }, [
+    el("div", { class: "field" }, [
       el("label", { for: "inp-accept-rate" }, [subLabel(`${t("labelAcceptRate")} `, "π", "v", " (opt.)")]),
       el("input", {
         id: "inp-accept-rate",
@@ -1641,7 +1640,7 @@ function buildVenueSection() {
     ]),
     grid,
     !state.form.unfinished && icmlPoolChoice() ? el("p", { class: "field-hint", text: t("icmlPoolHint") }) : null,
-    !state.form.unfinished && readout,
+    readout,
     poolHint,
   ]);
 }
@@ -1903,17 +1902,17 @@ function buildAdvancedDetails() {
         chk("vision", f.unfinished ? "optSchematics" : "optVision"),
         chk("pairwise", "optPairwise"),
         chk("swapPairwise", "optSwapPairwise"),
-        !f.unfinished && chk("noiseScaling", "optNoiseScaling"),
+        chk("noiseScaling", "optNoiseScaling"),
         !f.unfinished && chk("oral", "optOral"),
         chk("useCache", "optUseCache"),
       ]),
       el("div", { class: "field-grid-3" }, [
-        !f.unfinished && numField("pairwiseAlpha", "labelPairwiseAlpha", { step: "0.05", min: "0", max: "1" }),
+        numField("pairwiseAlpha", "labelPairwiseAlpha", { step: "0.05", min: "0", max: "1" }),
         numField("k", "labelKOverride", { min: "2", max: "30", placeholder: "Auto" }),
         numField("permutations", "labelMOverride", { min: "1", max: "9", placeholder: "Auto" }),
         !f.unfinished && numField("oralK", "labelOralK", { min: "2", max: "20", placeholder: "Auto" }),
         !f.unfinished && numField("oralAwards", "labelOralAwards", { min: "0", max: "10" }),
-        !f.unfinished && numField("recencyOffset", "labelRecencyOffset", { step: "0.05", placeholder: "Auto" }),
+        numField("recencyOffset", "labelRecencyOffset", { step: "0.05", placeholder: "Auto" }),
         numField("maxChars", "labelMaxChars", { min: "10000", step: "5000" }),
         numField("workers", "labelWorkers", { min: "1", max: "16" }),
         numField("seed", "labelSeed"),
@@ -2108,7 +2107,16 @@ function stateLabel(st) {
 
 // ---------- STATE 3: Verdict & Forensic Report ----------
 function isUnfinished(p) {
-  return p.review_mode === "unfinished" || Boolean(p.protocol_audit?.unfinished);
+  return p.review_mode === "unfinished" || Boolean(p.protocol_audit?.unfinished)
+    || p.calibration?.reason === "unfinished" || p.calibration?.reference_only === true
+    || p.calibration?.status === "reference_only";
+}
+
+function draftProbability(p) {
+  const value = p.calibration?.p_accept;
+  // Earlier draft reports contain ranks only. Do not infer a probability from them.
+  if (!Number.isFinite(value) || value < 0 || value > 1) return null;
+  return `${t("draftProbabilityLabel")} ${fmtPct(value)} · ${t("draftProbabilityNote")}`;
 }
 
 function renderReport() {
@@ -2139,6 +2147,7 @@ function renderReport() {
 
 function buildUnfinishedCard(p) {
   const masking = p.protocol_audit?.unfinished || {};
+  const probability = draftProbability(p);
   const candidate = masking.candidate || {};
   const rank = p.ranking || {};
   const meta = [[p.venue, p.year].filter(Boolean).join(" "), rank.model].filter(Boolean);
@@ -2150,6 +2159,7 @@ function buildUnfinishedCard(p) {
       el("p", { class: "verdict-subtitle num", text: meta.join(" · ") }),
     ]),
     el("div", { class: "verdict-body-pad" }, [
+      probability ? el("div", { class: "banner warn num" }, el("strong", { text: probability })) : null,
       el("div", { class: "stat-strip" }, [
         statCell(t("colMeanRank"), fmtNum(rank.dim_mean_ranks?.overall)),
         statCell(t("overallPercentile"), fmtPct(rank.dim_percentiles?.overall)),

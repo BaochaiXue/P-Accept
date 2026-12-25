@@ -94,6 +94,14 @@ def test_js_no_innerhtml_and_no_buzzwords() -> None:
     assert not buzzword_hits, "Found banned buzzwords in UI:\n" + "\n".join(buzzword_hits)
 
 
+def test_draft_probability_warning_matches_bilingual_reports() -> None:
+    from p_accept.unfinished import probability_notice
+
+    i18n = (STATIC_DIR / "js" / "i18n.js").read_text(encoding="utf-8")
+    for zh in (False, True):
+        assert f'draftProbabilityNote: "{probability_notice(zh=zh)}"' in i18n
+
+
 def test_viz_safe_toy_math_and_exports() -> None:
     viz_src = (STATIC_DIR / "js" / "viz.js").read_text(encoding="utf-8")
     for fn_name in (

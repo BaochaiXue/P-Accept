@@ -1910,7 +1910,7 @@ def test_step1_page_limit_pinning_and_direct_reject(tmp_path: Path, monkeypatch)
     assert reached["called"] is True
 
 
-def test_unfinished_ensemble_uses_only_masked_inputs_and_skips_calibration(tmp_path, monkeypatch):
+def test_unfinished_ensemble_reports_stage_d_for_reference_only(tmp_path, monkeypatch):
     cand = _make_v41_pdf(
         tmp_path / "draft.pdf", "A Draft\nAbstract\nSparse quantization kernel. Accuracy XX% vs 72.3%.",
         n_pages=1,
@@ -1924,9 +1924,9 @@ def test_unfinished_ensemble_uses_only_masked_inputs_and_skips_calibration(tmp_p
         )
 
     def forbidden(*args, **kwargs):
-        pytest.fail("A full-page image, calibrator or Stage 2 must not run.")
+        pytest.fail("A full-page image or Stage 2 must not run.")
 
-    for name in ("render_blind_page_montages", "load_calibrator", "_score_stage_d", "_run_stage2_oral_cohort"):
+    for name in ("render_blind_page_montages", "_run_stage2_oral_cohort"):
         monkeypatch.setattr(cli_mod, name, forbidden)
 
     def render_schematic(source, directory, *, max_figures):
@@ -1971,19 +1971,32 @@ def test_unfinished_ensemble_uses_only_masked_inputs_and_skips_calibration(tmp_p
 
     monkeypatch.setattr(cli_mod, "create_evaluator", lambda spec, **kw: Reviewer(spec))
     out = tmp_path / "draft-review.md"
+    sidecar = tmp_path / "progress.jsonl"
+    monkeypatch.setenv("P_ACCEPT_PROGRESS_FILE", str(sidecar))
     models = ("codex:gpt-6.3-astra", "claude:opus-5.6")
     assert cli_mod.main([
         "evaluate", "--unfinished", "--candidate", str(cand), "--refs-dir", str(refs),
         "--venue", "ICLR", "--main-page-limit", "9", "--model", models[0], "--ensemble-model", models[1],
-        "--no-cache", "--no-pdf", "--out", str(out),
+        "--accept-rate", "0.24", "--lang", "zh", "--no-cache", "--no-pdf", "--out", str(out),
     ]) == 0
     for model in models:
         assert seen.count((model, True)) == 1 and seen.count((model, False)) == 10
     data = json.loads(out.with_suffix(".json").read_text())
     assert data["review_mode"] == "unfinished"
-    assert data["calibration"] == {"status": "not_calibrated", "reason": "unfinished"}
+    cal = data["calibration"]
+    assert cal["reference_only"] and cal["status"] == "reference_only" and cal["reason"] == "unfinished"
+    assert "positioning" not in cal and "bayes_decision" not in cal
+    assert 0 < cal["p_accept"] == cal["p_oracle"] < 1
+    assert cal["venue_accept_rate"] == 0.24
+    assert "p_listwise" in cal and "p_pairwise" in cal
+    assert data["oral_comparison"]["status"] == "unfinished"
+    assert cal["notice"] == "仅供参考，未针对未完稿校准"
+    reference = f"{cal['p_accept']:.1%} · {cal['notice']}"
+    progress = [json.loads(line) for line in sidecar.read_text().splitlines()]
+    assert any(e["stage"] == "stage_d" and e["state"] == "completed" and reference in e["message"] for e in progress)
     audit = data["protocol_audit"]
+    assert audit["noise_scaling"]
     assert audit["unfinished"]["target_ratio"] == 0.5
     assert audit["unfinished"]["schematics"] == {"candidate": 1, "peers": 10}
     assert len(data["pairwise"]["anchor_details"]) == 3
-    assert "Short draft" in out.read_text() and "P(Accept)" not in out.read_text()
+    assert "Short draft" in out.read_text() and f"录用概率 {reference}" in out.read_text()

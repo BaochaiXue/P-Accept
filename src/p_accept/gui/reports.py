@@ -11,8 +11,30 @@ from typing import Any
 from p_accept.gui.contracts import GuiError
 from p_accept.gui.files import FileRegistry
 from p_accept.pdf_report import render_report_pdf
+from p_accept.unfinished import is_unfinished_report, probability_notice
 
 _REQUIRED_MARKERS = ("calibration", "dossier", "protocol_audit", "ranking")
+
+
+def report_metrics(payload: dict[str, Any]) -> dict[str, Any]:
+    """Preserve the draft caveat wherever an API summary exposes the probability."""
+    cal = payload.get("calibration") if isinstance(payload.get("calibration"), dict) else {}
+    audit = payload.get("protocol_audit") if isinstance(payload.get("protocol_audit"), dict) else {}
+    if is_unfinished_report(cal, audit, payload.get("review_mode")):
+        return {
+            "review_mode": "unfinished",
+            "reference_only": True,
+            "notice": cal.get("notice") or (probability_notice() if cal.get("p_accept") is not None else None),
+            "p_accept": cal.get("p_accept"),
+            "tier_key": None,
+            "tier_label": None,
+        }
+    pos = cal.get("positioning") if isinstance(cal.get("positioning"), dict) else {}
+    return {
+        "p_accept": cal.get("p_accept"),
+        "tier_key": pos.get("tier_key"),
+        "tier_label": pos.get("label_en") or pos.get("tier_label") or pos.get("tier_key"),
+    }
 
 
 class ReportService:
@@ -76,16 +98,12 @@ class ReportService:
         summaries: list[dict[str, Any]] = []
         for entry in entries:
             payload = entry["payload"]
-            cal = payload.get("calibration") if isinstance(payload.get("calibration"), dict) else {}
-            pos = cal.get("positioning") if isinstance(cal.get("positioning"), dict) else {}
             summaries.append({
                 "report_id": entry["report_id"],
                 "title": str(payload.get("candidate_title") or entry["json_path"].stem),
                 "venue": payload.get("venue"),
                 "year": payload.get("year"),
-                "p_accept": cal.get("p_accept"),
-                "tier_key": pos.get("tier_key"),
-                "tier_label": pos.get("label_en") or pos.get("tier_label") or pos.get("tier_key"),
+                **report_metrics(payload),
                 "artifacts": dict(entry["artifacts"]),
             })
         return summaries

@@ -58,7 +58,9 @@ const DICT = {
     // Configure state
     secManuscript: "Candidate Manuscript",
     unfinishedMode: "Unfinished draft with pending results",
-    unfinishedHint: "Keep XX for pending results. P-Accept replaces a similar share of peer results with XX in the review text. Reviewers treat all papers as unfinished and success claims as hypotheses. Only identifiable overview and method diagrams are shown. You get relative ranks without an acceptance forecast or Stage 2.",
+    unfinishedHint: "Keep XX for pending results. P-Accept replaces a similar share of peer results with XX in the review text. Reviewers treat all papers as unfinished and success claims as hypotheses. Only identifiable overview and method diagrams are shown. Stage 2 is skipped.",
+    draftProbabilityLabel: "P(Accept)",
+    draftProbabilityNote: "For reference only · not calibrated for unfinished drafts",
     optSchematics: "Show identified overview and method diagrams only",
     schematics: "Diagrams",
     diagramCounts: "Diagrams extracted (draft / all peers)",
@@ -363,7 +365,9 @@ const DICT = {
 
     secManuscript: "待审稿件",
     unfinishedMode: "未完工模式（实验结果待补）",
-    unfinishedHint: "未跑完的结果保留 XX。系统会在送审文本中把参考论文相近比例的结果替换为 XX。所有审稿员都按未完工稿件评审整组论文，把成功表述视为假设。图片仅保留能识别的概览图和方法示意图。报告只给相对排名，不预测录用概率，也不进行第二阶段评估。",
+    unfinishedHint: "未跑完的结果保留 XX。系统会在送审文本中把参考论文相近比例的结果替换为 XX。所有审稿员都按未完工稿件评审整组论文，把成功表述视为假设。图片仅保留能识别的概览图和方法示意图。未完工模式跳过第二阶段评估。",
+    draftProbabilityLabel: "录用概率",
+    draftProbabilityNote: "仅供参考，未针对未完稿校准",
     optSchematics: "仅展示识别出的概览图和方法示意图",
     schematics: "示意图",
     diagramCounts: "提取的示意图数量（待审稿 / 全部参考论文）",

@@ -28,6 +28,7 @@ from p_accept.evaluators.discovery import (
 )
 from p_accept.gui.contracts import GuiError
 from p_accept.gui.files import FileRegistry
+from p_accept.gui.reports import report_metrics
 from p_accept.oral import search_oral_peers
 from p_accept.presets import _presets_dir, list_presets, normalize_venue_name, reference_pool_choice, search_preset_peers
 from p_accept.resources import bundled_path
@@ -263,17 +264,13 @@ class CatalogService:
                     report_id = self._reports.load_report(json_rec["id"])["report_id"]
                 except GuiError:
                     report_id = None
-            cal = data.get("calibration") if isinstance(data.get("calibration"), dict) else {}
-            pos = cal.get("positioning") if isinstance(cal.get("positioning"), dict) else {}
             results.append({
                 "id": stem,
                 "report_id": report_id,
                 "title": str(data.get("candidate_title") or stem),
                 "venue": data.get("venue"),
                 "year": data.get("year"),
-                "p_accept": cal.get("p_accept"),
-                "tier_key": pos.get("tier_key"),
-                "tier_label": pos.get("label_en") or pos.get("tier_label") or pos.get("tier_key"),
+                **report_metrics(data),
                 "json_id": json_rec["id"],
                 "pdf_id": pdf_id,
                 "pdf_zh_id": pdf_zh_id,

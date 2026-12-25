@@ -535,7 +535,7 @@ def test_unfinished_preview_and_job_arguments(gui_env: dict[str, Any]) -> None:
     image = gui_env["ctx"].files.get_record(preview["montage_ids"][0])["path"]
     assert image.parent.name == "schematics"
     assert preview["result_coverage"] == pre["result_coverage"]
-    req["mask_ratio"] = 0.45
+    req.update(mask_ratio=0.45, accept_rate=0.21, recency_offset=-0.1, pairwise_alpha=0.25)
     status, pre = client.post_json("/api/preflight-check", req)
     assert status == 200
     job_paths = {key: gui_env["workspace"] / key for key in ("report_pdf", "subagent_dir", "cache_file")}
@@ -543,6 +543,9 @@ def test_unfinished_preview_and_job_arguments(gui_env: dict[str, Any]) -> None:
     for cmd in (argv, pre["cli_preview"]):
         assert "--unfinished" in cmd
         assert cmd[cmd.index("--mask-ratio") + 1] == "0.45"
+        assert cmd[cmd.index("--accept-rate") + 1] == "0.21"
+        assert cmd[cmd.index("--recency-offset") + 1] == "-0.1"
+        assert cmd[cmd.index("--pairwise-alpha") + 1] == "0.25"
         assert "--no-vision" not in cmd
 
 
@@ -980,6 +983,18 @@ sys.exit(3)
 # ---------------------------------------------------------------------------
 # 5. Reports Load & Bilingual EN/ZH Re-Render + CLI Background Launch/Shutdown
 # ---------------------------------------------------------------------------
+
+
+def test_report_summaries_keep_draft_probability_caveat() -> None:
+    from p_accept.gui.reports import report_metrics
+
+    calibrated = {"p_accept": 0.605, "positioning": {"tier_key": "accept"}}
+    assert report_metrics({"calibration": calibrated})["tier_key"] == "accept"
+    draft = report_metrics({"review_mode": "unfinished", "calibration": calibrated})
+    assert draft["reference_only"] and draft["p_accept"] == 0.605
+    assert draft["tier_key"] is None and draft["tier_label"] is None
+    historic = report_metrics({"calibration": {"status": "not_calibrated", "reason": "unfinished"}})
+    assert historic["p_accept"] is None and historic["review_mode"] == "unfinished"
 
 
 def test_reports_load_and_bilingual_pdf_rerender(gui_env: dict[str, Any]) -> None:
