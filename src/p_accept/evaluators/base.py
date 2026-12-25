@@ -22,6 +22,23 @@ except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
 
 
+UNFINISHED_REVIEW_NOTICE = """UNFINISHED REVIEW MODE
+All manuscripts in this comparison are unfinished drafts, including any written as if the experiments succeeded. Apply the same rules to every paper, regardless of the number or placement of placeholders.
+- XX means an experiment has not run or its result is unavailable in this review. Never infer, reconstruct or invent missing values, effect sizes, significance or wins. Preserve visible measurements separately.
+- Treat success claims that depend on pending or masked results as conditional hypotheses. Consider their potential value if true, but never cite them as observed evidence.
+- Any images are selected method schematics only. Use them to understand the design. Ignore apparent empirical results in images. Apply the same standard to every draft. Do not reward or penalize differences in the availability of diagrams, plots or tables.
+- Give no credit, penalty, tie-break or veto for missing values alone. Where applicable, use "unknown" for missing measurements and "unobservable" with impact "none" for verification blocked solely by masking or pending runs.
+- Within the requested aspect, assess the design, controls, feasibility, remaining risks and visible evidence. Distinguish an absent control from a planned control with an unknown outcome. Keep genuine contradictions and design flaws in scope.
+These evidence rules override any assumption of completed experiments. Keep the requested output schema."""
+
+
+def review_system_prompt(evaluator: BaseOfflineEvaluator, prompt: str) -> str:
+    """Apply the same instructions before the host/direct evaluator split."""
+    if getattr(evaluator, "unfinished", False):
+        return f"{UNFINISHED_REVIEW_NOTICE}\n\n{prompt}"
+    return prompt
+
+
 @dataclass
 class EvalResponse:
     """Structured response returned by an offline LLM evaluator."""
@@ -291,8 +308,11 @@ class CheckpointStore:
 
     @staticmethod
     def evaluator_key_parts(evaluator: BaseOfflineEvaluator) -> tuple[str, ...]:
-        """Keep the provider/model key unless an adapter supplies extra settings."""
-        return (evaluator.provider, evaluator.model, *getattr(evaluator, "cache_options", ()))
+        """Preserve finished keys and bind all draft checkpoints to the review instructions."""
+        parts = (evaluator.provider, evaluator.model, *getattr(evaluator, "cache_options", ()))
+        if getattr(evaluator, "unfinished", False):
+            return (*parts, UNFINISHED_REVIEW_NOTICE)
+        return parts
 
     def get(self, key: str) -> dict[str, Any] | None:
         with self._lock:
@@ -329,6 +349,7 @@ class BaseOfflineEvaluator(ABC):
     provider: str = "unknown"
     model: str = "unknown"
     supports_vision: bool = False
+    unfinished: bool = False
 
     @abstractmethod
     def complete_json(

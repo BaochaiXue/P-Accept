@@ -18,9 +18,11 @@ from p_accept.blind import (
     blind_pdf_file,
     count_main_body_pages_from_pages,
     render_blind_page_montages,
+    render_blind_schematics,
 )
 from p_accept.gui.contracts import GuiError
 from p_accept.gui.security import SecurityPolicy
+from p_accept.unfinished import result_coverage
 
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 ALLOWED_UPLOAD_EXTS: frozenset[str] = frozenset({".pdf", ".md", ".txt", ".json"})
@@ -191,8 +193,10 @@ class FileRegistry:
             })
         return found
 
-    def generate_blind_preview(self, file_id: str, *, max_montages: int = 2) -> dict[str, Any]:
-        """Run 0-token local blinding, leakage audit, and masked 2x2 montage rendering."""
+    def generate_blind_preview(
+        self, file_id: str, *, max_montages: int = 2, unfinished: bool = False, max_chars: int = 70000
+    ) -> dict[str, Any]:
+        """Inspect the blind text and render only the images permitted in this mode."""
         rec = self.get_record(file_id)
         path: Path = rec["path"]
         if not path.is_file():
@@ -208,27 +212,32 @@ class FileRegistry:
         blinded = blind_paper(
             raw,
             "Paper_01",
-            max_body_chars=70000,
+            max_body_chars=max_chars,
             include_title=False,
             strict=True,
             preserve_technical_appendix=True,
         )
         montage_ids: list[str] = []
-        if path.suffix.lower() == ".pdf":
+        if max_montages and path.suffix.lower() == ".pdf":
             preview_dir = self._previews_dir / file_id
+            if unfinished:
+                preview_dir = preview_dir / "schematics"
             preview_dir.mkdir(parents=True, exist_ok=True)
             for old in preview_dir.glob("*.jpg"):
                 old.unlink(missing_ok=True)
             for old in preview_dir.glob("*.png"):
                 old.unlink(missing_ok=True)
-            montage_paths = render_blind_page_montages(path, preview_dir, max_montages=clamped_m)
+            if unfinished:
+                montage_paths = render_blind_schematics(path, preview_dir, max_figures=clamped_m)
+            else:
+                montage_paths = render_blind_page_montages(path, preview_dir, max_montages=clamped_m)
             for mp in montage_paths:
                 m_rec = self._store_path(mp.resolve(), role="montage", inspect_pdf=False)
                 montage_ids.append(m_rec["id"])
 
         raw_chars = len(raw.raw_text or "")
         blind_chars = len(blinded.blind_text or "")
-        return {
+        preview = {
             "leakage_passed": bool(blinded.audit_passed),
             "redacted_chars": max(0, raw_chars - blind_chars),
             "raw_chars": raw_chars,
@@ -237,6 +246,9 @@ class FileRegistry:
             "preview_excerpt": (blinded.blind_text or "")[:1800],
             "audit_findings": list(blinded.audit_findings),
         }
+        if unfinished:
+            preview["result_coverage"] = result_coverage(blinded.blind_text)
+        return preview
 
     def _save_ref_upload(
         self,

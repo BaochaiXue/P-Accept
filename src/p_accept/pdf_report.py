@@ -30,7 +30,7 @@ from p_accept.calibration import (
 )
 from p_accept.protocol import format_peer_provenance
 from p_accept.ranking import DIMENSIONS, DIMENSIONS_V2
-from p_accept.report import oral_summary, order_margins, veto_cap_note
+from p_accept.report import oral_summary, order_margins, unfinished_sections, unfinished_summary, veto_cap_note
 
 # Restrained archival print ink palette (pure paper, rich ink, hairline gray, 1 quiet accent)
 INK = {
@@ -96,19 +96,9 @@ def _clean_model_name(model_str: str) -> str:
     ).strip() or "offline-model"
 
 
-def _extract_normalized_metrics(payload: dict[str, Any]) -> dict[str, Any]:
+def _calibrated_metrics(payload: dict[str, Any]) -> dict[str, Any]:
     cal = payload.get("calibration") or {}
-    rk = payload.get("ranking") or {}
     dos = payload.get("dossier") or {}
-    pw = payload.get("pairwise")
-    audit = payload.get("protocol_audit")
-
-    venue = str(payload.get("venue") or "Venue")
-    year = payload.get("year")
-    venue_label = f"{venue} {year}" if year else venue
-    peer_label = payload.get("ref_venue") or venue
-    if payload.get("ref_year") and payload.get("ref_venue"):
-        peer_label = f"{peer_label} {payload['ref_year']}"
     pi_v = float(cal.get("venue_accept_rate", 0.25))
 
     vn = payload.get("venue_noise_info") or {}
@@ -157,6 +147,35 @@ def _extract_normalized_metrics(payload: dict[str, Any]) -> dict[str, Any]:
     )
     if not is_borda:
         pos = apply_stage2_strong_accept_gate(pos, oral)
+    return {
+        "pi_v": pi_v,
+        "p_main": p_main,
+        "lo_main": lo_main,
+        "hi_main": hi_main,
+        "p_ss": p_ss,
+        "ss_lo": ss_lo,
+        "ss_hi": ss_hi,
+        "is_borda": is_borda,
+        "pos": pos,
+    }
+
+
+def _extract_normalized_metrics(payload: dict[str, Any]) -> dict[str, Any]:
+    cal = payload.get("calibration") or {}
+    rk = payload.get("ranking") or {}
+    dos = payload.get("dossier") or {}
+    pw = payload.get("pairwise")
+    audit = payload.get("protocol_audit")
+    unfinished = payload.get("review_mode") == "unfinished" or cal.get("reason") == "unfinished"
+    if unfinished and not (audit or {}).get("unfinished"):
+        raise ValueError("Unfinished reports need the masking audit to render a conditional comparison.")
+
+    venue = str(payload.get("venue") or "Venue")
+    year = payload.get("year")
+    venue_label = f"{venue} {year}" if year else venue
+    peer_label = payload.get("ref_venue") or venue
+    if payload.get("ref_year") and payload.get("ref_venue"):
+        peer_label = f"{peer_label} {payload['ref_year']}"
 
     cand_raw = str(payload.get("candidate_title") or "").strip()
     if not cand_raw:
@@ -186,16 +205,8 @@ def _extract_normalized_metrics(payload: dict[str, Any]) -> dict[str, Any]:
         "venue_label": venue_label,
         "peer_label": peer_label,
         "model": model_name,
-        "pi_v": pi_v,
-        "p_main": p_main,
-        "lo_main": lo_main,
-        "hi_main": hi_main,
-        "p_ss": p_ss,
-        "ss_lo": ss_lo,
-        "ss_hi": ss_hi,
-        "is_borda": is_borda,
+        **({} if (audit or {}).get("unfinished") else _calibrated_metrics(payload)),
         "borda_mean": float(cal.get("borda_mean", rk.get("borda_mean", overall_pct))),
-        "pos": pos,
         "k_refs": k_refs,
         "n_perm": n_perm,
         "active_dims": active_dims,
@@ -955,6 +966,8 @@ def _render_dotplot_svg(vm: dict[str, Any], accent: str, *, lang: str = "en", co
         else "'Lato','Liberation Sans',sans-serif"
     )
     med_lbl = "录用中位数" if lang == "zh" else "Accepted Median"
+    if (vm.get("audit") or {}).get("unfinished"):
+        med_lbl = "同行中位数" if lang == "zh" else "Peer median"
     top_lbl = "前 25%" if lang == "zh" else "Top 25%"
 
     parts = [
@@ -1042,11 +1055,62 @@ def _comparison_note(payload: dict[str, Any], zh: bool) -> str:
     return ""
 
 
+def _unfinished_card(vm: dict[str, Any], ranking: dict[str, Any], zh: bool) -> dict[str, Any]:
+    audit = vm["audit"]
+    return {
+        "heading": "未完稿对比" if zh else "Unfinished draft comparison",
+        "rank_label": "综合平均名次" if zh else "Overall mean rank",
+        "rank": f"#{vm['overall_rank']:.1f}/{vm['k_refs'] + 1}",
+        "percentile_label": "同行百分位" if zh else "Peer percentile",
+        "percentile": f"{vm['overall_pct']:.1%}",
+        "summary": unfinished_summary(audit["unfinished"], zh=zh),
+        "sections": unfinished_sections(audit, vm["dossier"], ranking, vm["pairwise"], zh=zh),
+    }
+
+
+def _unfinished_html(vm: dict[str, Any], card: dict[str, Any], lang: str) -> str:
+    feedback = []
+    for title, rows in card["sections"]:
+        feedback.append(f"<h2>{html.escape(title)}</h2>")
+        feedback.extend(f"<p>{html.escape(row)}</p>" for row in rows)
+    return f"""<!doctype html>
+<html lang="{lang}"><head><meta charset="utf-8">
+<title>P-Accept · {card['heading']} · {html.escape(vm['title'])}</title>
+<style>
+  @page {{ size: Letter; margin: 0.65in; }}
+  body {{ font: 10.5pt/1.5 'Lato', 'Noto Sans CJK SC', sans-serif; color: {INK['body']};
+          overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }}
+  header, h2 {{ border-top: 1pt solid {INK['rule']}; padding-top: 8pt; color: {INK['navy']};
+                font-weight: bold; break-after: avoid; }}
+  header {{ border-color: {INK['black']}; }}
+  h1 {{ font: bold 20pt/1.25 Georgia, serif; }}
+  h2 {{ margin: 18pt 0 6pt; font-size: 13pt; }}
+  section {{ display: flex; gap: 60pt; border-block: 1pt solid {INK['rule']}; padding: 10pt 0; }}
+  strong {{ display: block; font-size: 25pt; color: {INK['navy']}; }}
+  p {{ margin: 0 0 8pt; break-inside: avoid; }}
+  aside {{ margin: 14pt 0 22pt; font-size: 12pt; }}
+  main {{ break-before: page; }}
+</style></head><body>
+<header>P-Accept · {card['heading']} · {html.escape(vm['venue_label'])}</header>
+<h1>{html.escape(vm['title'])}</h1>
+<section>
+  <div>{card['rank_label']}<strong>{card['rank']}</strong></div>
+  <div>{card['percentile_label']}<strong>{card['percentile']}</strong></div>
+</section>
+<aside>{html.escape(card['summary'])}</aside>
+{_render_dotplot_svg(vm, INK['navy'], lang=lang)}
+<h2>{html.escape(vm['model'])} · {html.escape(vm['peer_label'])}</h2>
+<main>{''.join(feedback)}</main>
+</body></html>"""
+
+
 def build_report_html(payload: dict[str, Any], *, lang: str = "en") -> str:
     """Build print-ready 2-part editorial HTML/CSS/SVG (Part I: Review Card, Part II: Review Feedback)."""
     is_zh = str(lang or "en").lower().startswith("zh")
     lang_code = "zh" if is_zh else "en"
     vm = _extract_normalized_metrics(payload)
+    if (vm["audit"] or {}).get("unfinished"):
+        return _unfinished_html(vm, _unfinished_card(vm, payload["ranking"], is_zh), lang_code)
     pos = vm["pos"]
     tier_idx = int(pos["tier_index"])
     tier_label_en = str(pos["label"])
@@ -2138,9 +2202,13 @@ def _render_via_matplotlib(payload: dict[str, Any], out_pdf: Path, *, lang: str 
     from matplotlib.textpath import TextToPath
 
     vm = _extract_normalized_metrics(payload)
-    pos = vm["pos"]
-    tier_idx = int(pos["tier_index"])
-    accent = _verdict_color(tier_idx)
+    card = None
+    if (vm["audit"] or {}).get("unfinished"):
+        card = _unfinished_card(vm, payload["ranking"], lang == "zh")
+        accent = INK["navy"]
+    else:
+        pos = vm["pos"]
+        accent = _verdict_color(int(pos["tier_index"]))
     out_pdf.parent.mkdir(parents=True, exist_ok=True)
 
     with ExitStack() as resources:
@@ -2151,7 +2219,7 @@ def _render_via_matplotlib(payload: dict[str, Any], out_pdf: Path, *, lang: str 
 
         cjk_title = bool(_CJK_RE.search(vm["title"]))
         font_cjk = None
-        if cjk_title or lang == "zh":
+        if cjk_title or lang == "zh" or (card and _CJK_RE.search(str(card["sections"]))):
             font_cjk = _cjk_font_properties()
             # Type 42 needs TrueType outlines. A CJK collection with CFF
             # outlines can yield selectable text but a blank rendered title.
@@ -2176,8 +2244,12 @@ def _render_via_matplotlib(payload: dict[str, Any], out_pdf: Path, *, lang: str 
         ax.axis("off")
 
         ax.plot([0.68, 7.82], [10.35, 10.35], color=INK["black"], linewidth=1.6)
-        ax.text(0.68, 10.12, "PART I  ·  REVIEW CARD", fontsize=8.5, fontweight="bold", color=INK["muted"])
-        ax.text(7.82, 10.12, f"{vm['venue_label']}  ·  {vm['k_refs']} accepted peers", fontsize=9, fontweight="bold", color=INK["black"], ha="right")
+        zh_card = card and lang == "zh"
+        label_font = font_cjk if zh_card else None
+        heading = card["heading"] if card else "PART I  ·  REVIEW CARD"
+        context = vm["venue_label"] if card else f"{vm['venue_label']}  ·  {vm['k_refs']} accepted peers"
+        ax.text(0.68, 10.12, heading, fontproperties=label_font, fontsize=8.5, fontweight="bold", color=INK["muted"])
+        ax.text(7.82, 10.12, context, fontsize=9, fontweight="bold", color=INK["black"], ha="right")
 
         title_font = font_cjk.copy() if cjk_title else FontProperties(family="serif")
         title_font.set_size(16)
@@ -2191,20 +2263,27 @@ def _render_via_matplotlib(payload: dict[str, Any], out_pdf: Path, *, lang: str 
 
         # Subtle rounded Review Card frame
         ax.add_patch(FancyBboxPatch((0.68, 6.25), 7.14, 2.75, boxstyle="round,pad=0.02,rounding_size=0.08", facecolor=INK["tint"], edgecolor=INK["rule"], linewidth=0.9))
-        ax.text(0.95, 8.74, "STANDING VERDICT", fontsize=8, fontweight="bold", color=INK["light"])
-        ax.text(0.95, 8.12, str(pos["label"]), fontsize=26, fontweight="bold", family="serif", color=accent)
+        rank_label = card["rank_label"] if card else "STANDING VERDICT"
+        rank_value = card["rank"] if card else str(pos["label"])
+        pct_label = card["percentile_label"] if card else "ACCEPTANCE PROBABILITY"
+        pct_value = card["percentile"] if card else f"{vm['p_main']*100:.1f}%"
+        ax.text(0.95, 8.74, rank_label, fontproperties=label_font, fontsize=8, fontweight="bold", color=INK["light"])
+        ax.text(0.95, 8.12, rank_value, fontsize=26, fontweight="bold", family="serif", color=accent)
         ax.plot([4.55, 4.55], [7.88, 8.82], color=INK["rule"], linewidth=0.9)
-        ax.text(4.82, 8.74, "ACCEPTANCE PROBABILITY", fontsize=8, fontweight="bold", color=INK["light"])
-        ax.text(4.82, 8.15, f"{vm['p_main']*100:.1f}%", fontsize=30, fontweight="bold", color=INK["black"])
-        sub_prob_line = (
-            f"90% CI: {vm['lo_main']*100:.1f}%–{vm['hi_main']*100:.1f}%  |  Borda: {vm['borda_mean']:.3f}"
-            if vm.get("is_borda")
-            else f"90% range: {vm['lo_main']*100:.1f}%–{vm['hi_main']*100:.1f}%  |  Single-shot: {vm['p_ss']*100:.1f}%"
-        )
-        ax.text(4.82, 7.82, sub_prob_line, fontsize=8.4, color=INK["muted"])
+        ax.text(4.82, 8.74, pct_label, fontproperties=label_font, fontsize=8, fontweight="bold", color=INK["light"])
+        ax.text(4.82, 8.15, pct_value, fontsize=30, fontweight="bold", color=INK["black"])
+        if not card:
+            sub_prob_line = (
+                f"90% CI: {vm['lo_main']*100:.1f}%–{vm['hi_main']*100:.1f}%  |  Borda: {vm['borda_mean']:.3f}"
+                if vm.get("is_borda")
+                else f"90% range: {vm['lo_main']*100:.1f}%–{vm['hi_main']*100:.1f}%  |  Single-shot: {vm['p_ss']*100:.1f}%"
+            )
+            ax.text(4.82, 7.82, sub_prob_line, fontsize=8.4, color=INK["muted"])
         ax.plot([0.95, 7.55], [7.55, 7.55], color=INK["rule_soft"], linewidth=0.8)
 
-        if payload.get("calibration", {}).get("page_limit_rejected"):
+        if card:
+            summary_txt = card["summary"]
+        elif payload.get("calibration", {}).get("page_limit_rejected"):
             summary_txt = "Rejected by the pre-evaluation main-body page-limit gate (0 LLM tokens); no peer ranking or scientific evaluation was performed."
         else:
             s2_gate = f" {pos['stage2_gate_note']}" if (pos.get("stage2_capped") and pos.get("stage2_gate_note")) else ""
@@ -2213,27 +2292,29 @@ def _render_via_matplotlib(payload: dict[str, Any], out_pdf: Path, *, lang: str 
             if s2_status:
                 s2_status = f" Stage 2 {s2_status}." if vm["oral"].get("status") == "scored" else f" {s2_status}"
             summary_txt = f"{pos['summary']} Ranked #{vm['overall_rank']:.1f} of {vm['k_refs']+1} against accepted {vm['peer_label']} papers ({pos['lift_vs_prior']:.2f}x the {vm['pi_v']*100:.1f}% venue rate).{s2_gate}{veto_note}{s2_status}"
-        summary = textwrap.fill(summary_txt, width=84)
+        summary = summary_txt if zh_card else textwrap.fill(summary_txt, width=84)
         summary_fs, summary_ls = 10, 1.45
         if summary.count("\n") > 4:  # cap and Stage 2 notes: smaller type keeps the summary inside the card frame
             summary = textwrap.fill(summary_txt, width=94)
             summary_fs, summary_ls = 9, 1.35
-        ax.text(0.95, 7.34, summary, fontsize=summary_fs, family="serif", color=INK["body"], va="top", linespacing=summary_ls)
+        ax.text(0.95, 7.34, summary, fontsize=summary_fs, fontproperties=label_font or FontProperties(family="serif"), color=INK["body"], va="top", linespacing=summary_ls)
 
         # Minimalist dot-plot
-        ax.text(0.68, 5.75, "PEER-ANCHORED PROFILE", fontsize=9.2, fontweight="bold", color=INK["black"])
+        ax.text(0.68, 5.75, "多维度同行排名" if zh_card else "PEER-ANCHORED PROFILE", fontproperties=label_font, fontsize=9.2, fontweight="bold", color=INK["black"])
         ax.plot([0.68, 7.82], [5.62, 5.62], color=INK["black"], linewidth=1.0)
         dims = [d for d in vm["active_dims"] if d != "overall"] + (["overall"] if "overall" in vm["active_dims"] else [])
         x0, plen = 2.25, 4.15
         ax.plot([x0 + 0.5 * plen] * 2, [2.15, 5.30], color="#C7C2B8", linestyle="--", linewidth=0.9)
-        ax.text(x0 + 0.5 * plen, 5.38, "Accepted Median", fontsize=8.2, ha="center", color=INK["muted"])
+        median = ("同行中位数" if zh_card else "Peer median") if card else "Accepted Median"
+        ax.text(x0 + 0.5 * plen, 5.38, median, fontproperties=label_font, fontsize=8.2, ha="center", color=INK["muted"])
         y_cur = 5.02
         for dim in dims:
             pct = max(0.0, min(1.0, float(vm["dim_pcts"][dim])))
             mr = float(vm["dim_ranks"].get(dim, 0.0))
             is_ov = dim == "overall"
             dx = x0 + pct * plen
-            ax.text(0.68, y_cur, dim.replace("_", " ").title(), fontsize=10, fontweight=("bold" if is_ov else "normal"), va="center", color=INK["black"])
+            label = _ZH_DIM_LABELS.get(dim, dim) if zh_card else dim.replace("_", " ").title()
+            ax.text(0.68, y_cur, label, fontproperties=label_font, fontsize=10, fontweight=("bold" if is_ov else "normal"), va="center", color=INK["black"])
             ax.plot([x0, x0 + plen], [y_cur, y_cur], color=INK["rule_soft"], linewidth=2.0)
             ax.plot([x0, dx], [y_cur, y_cur], color=(accent if is_ov else "#57534E"), linewidth=(2.2 if is_ov else 1.5))
             ax.add_patch(Circle((dx, y_cur), radius=(0.085 if is_ov else 0.065), facecolor=(accent if is_ov else INK["black"]), edgecolor="none"))
@@ -2286,11 +2367,12 @@ def _render_via_matplotlib(payload: dict[str, Any], out_pdf: Path, *, lang: str 
         ax2.axis("off")
 
         ax2.plot([0.68, 7.82], [10.35, 10.35], color=INK["black"], linewidth=1.6)
-        ax2.text(0.68, 10.12, "PART II  ·  REVIEW FEEDBACK", fontsize=8.5, fontweight="bold", color=INK["muted"])
+        feedback_label = card["heading"] if card else "PART II  ·  REVIEW FEEDBACK"
+        ax2.text(0.68, 10.12, feedback_label, fontproperties=label_font, fontsize=8.5, fontweight="bold", color=INK["muted"])
         ax2.text(7.82, 10.12, vm["venue_label"], fontsize=9, fontweight="bold", color=INK["black"], ha="right")
 
-        def _fit(f, a, y, txt):
-            if y - 0.16 * (txt.count("\n") + 1) >= 0.6:
+        def _fit(f, a, y, txt="", *, reserve=0.0):
+            if y - max(reserve, 0.16 * (txt.count("\n") + 1)) >= 0.6:
                 return f, a, y
             pdf.savefig(f, facecolor=INK["paper"])
             plt.close(f)
@@ -2301,8 +2383,40 @@ def _render_via_matplotlib(payload: dict[str, Any], out_pdf: Path, *, lang: str 
             a.axis("off")
             return f, a, 10.2
 
-        dos = vm["dossier"]
         y2 = 9.65
+        if card:
+            from functools import lru_cache
+
+            # A duel may combine a Chinese label, an English title and a long
+            # reviewer note. Measure the actual font rather than counting bytes.
+            body_font = FontProperties(size=9)
+            cjk_body = font_cjk.copy() if font_cjk else body_font
+            cjk_body.set_size(9)
+
+            @lru_cache(maxsize=4096)
+            def _advance(char, font):
+                return text_to_path.get_text_width_height_descent(char, font, ismath=False)[0]
+
+            for title, rows in card["sections"]:
+                fig2, ax2, y2 = _fit(fig2, ax2, y2, reserve=0.8)
+                ax2.text(0.68, y2, title, fontproperties=label_font, fontsize=12, fontweight="bold", color=accent, va="top")
+                y2 -= 0.31
+                for row in rows:
+                    font = cjk_body if _CJK_RE.search(row) else body_font
+                    lines = _wrap_to_width(
+                        row, lambda s: sum(_advance(c, font) for c in s) <= 7.08 * 72, max_lines=len(row),
+                    )
+                    for line in lines:
+                        fig2, ax2, y2 = _fit(fig2, ax2, y2, line)
+                        ax2.text(0.68, y2, line, fontproperties=font, fontsize=9, parse_math=False, color=INK["body"], va="top")
+                        y2 -= 0.18
+                    y2 -= 0.12
+                y2 -= 0.14
+            pdf.savefig(fig2, facecolor=INK["paper"])
+            plt.close(fig2)
+            return
+
+        dos = vm["dossier"]
         ax2.plot([0.68, 7.82], [y2, y2], color=INK["black"], linewidth=1.1)
         y2 -= 0.25
         ax2.text(0.68, y2, "01  Strengths", fontsize=10.5, fontweight="bold", family="serif", color=INK["black"], va="top")

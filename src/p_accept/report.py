@@ -136,6 +136,102 @@ def _anchor_ranks(ref_ordered_keys: Any, anchor_keys: Any) -> str:
     return " / ".join(f"#{n}" for n in sorted(ordered.index(k) + 1 for k in anchor_keys))
 
 
+def unfinished_summary(mask: dict[str, Any], *, zh: bool = False) -> str:
+    """Explain the counterfactual and its coverage without implying a probability."""
+    cand = mask["candidate"]
+    count = f"{cand['placeholders']}/{cand['result_slots']}" if cand["result_slots"] else "N/A"
+    target = f"{mask['target_ratio']:.1%}"
+    total = sum(p["result_slots"] for p in mask["peers"])
+    hidden = sum(p["placeholders"] + p["masked"] for p in mask["peers"])
+    pooled = f"{hidden / total:.1%}" if total else "N/A"
+    if zh:
+        return (
+            "所有论文均按未完稿评审。XX 代表未知结果，依赖这些结果的成功叙述只是假设。\n"
+            f"本稿 XX 占 {count}，对照稿目标为 {target}，合计实际占 {pooled}。\n"
+            "排名仅反映这一假设下的相对位置，无法预测录用概率。"
+        )
+    return (
+        "All papers are reviewed as unfinished drafts. XX denotes unknown results. "
+        "Claims of success that rely on them are hypotheses. "
+        f"XX covers {count} detected results in the draft. The target per peer is {target}, "
+        f"with {pooled} covered across all peers. These ranks cannot predict acceptance."
+    )
+
+
+def unfinished_sections(
+    audit: dict[str, Any],
+    dossier: dict[str, Any],
+    ranking: dict[str, Any],
+    pairwise: dict[str, Any] | None,
+    *,
+    zh: bool = False,
+) -> list[tuple[str, list[str]]]:
+    """One set of conditional review notes for Markdown and both PDF engines."""
+    mask = audit["unfinished"]
+    sanity = audit.get("sanity_check") or {}
+    status = str(sanity.get("status") or "unverified").upper()
+    source = mask["ratio_source"]
+    if zh:
+        source = "手动" if source == "manual" else "自动"
+    schematic = mask.get("schematics") or {}
+    staged = f"{schematic.get('candidate', 0)} / {schematic.get('peers', 0)}"
+    vision = "ON" if audit.get("vision") else "OFF"
+    alignment = f"层级对齐 {status}" if zh else f"Peer alignment {status}"
+    protocol = [
+        f"{audit.get('status_label', '')} · {audit.get('token_mode', '')} · "
+        f"K={ranking['k_refs']} · M={ranking['n_permutations']} · {alignment}",
+        (f"图像输入 {vision}。除盲审文本外，仅选用方法图和概览图的裁剪区域（本稿 / 对照稿共准备 {staged} 张），排除整页图像及结果图表。"
+         if zh else
+         f"Vision {vision}. Only method and overview crops may accompany blind text "
+         f"({staged} staged for draft / peers). Full pages, result plots and tables are excluded from image inputs."),
+        sanity.get("summary_zh" if zh else "summary") or sanity.get("summary"),
+        audit.get("override_reason"),
+        *(audit.get("deviations") or []),
+    ]
+    similarity = audit.get("mean_topic_similarity")
+    if similarity is not None:
+        protocol.append(f"平均主题相似度 {similarity:.3f}" if zh else f"Mean topic similarity {similarity:.3f}")
+    masking = [
+        (f"目标比例 {mask['target_ratio']:.1%}（{source}），随机种子 {mask['seed']}。比例按可见文本中识别的结果数值估算，不能衡量实验完成进度。"
+         if zh else
+         f"Target {mask['target_ratio']:.1%} ({source}), seed {mask['seed']}. "
+         "The heuristic counts result values in visible text. It cannot measure experimental progress."),
+        *(mask.get("warnings") or []),
+    ]
+    titles = {p["paper_id"]: p.get("title") for p in (audit.get("references") or [])}
+    for peer in mask["peers"]:
+        title = titles.get(peer["paper_id"]) or peer["paper_id"]
+        slots = peer["result_slots"]
+        share = f"{peer['ratio']:.1%}" if slots else "N/A"
+        coverage = f"{peer['placeholders']} + {peer['masked']}"
+        masking.append(
+            f"{share} · {coverage}（原有 XX + 新增遮挡），共 {slots} 项 · {title}" if zh else
+            f"{share} · {coverage} (existing XX + masked) of {slots} · {title}"
+        )
+    duels = []
+    for duel in (pairwise or {}).get("anchor_details") or []:
+        key = duel["ref_key"]
+        outcome = duel.get("outcome") or ("WIN" if duel.get("cand_won") else "LOSS")
+        if zh:
+            outcome = {"WIN": "胜", "TIE": "平", "LOSS": "负"}.get(outcome, outcome)
+        duels.append(f"{outcome} · {titles.get(key) or key} · {duel.get('verdict_reason', '')}")
+
+    sections = [
+        ("盲审比较" if zh else "Blind comparison", ranking.get("candidate_rationales")),
+        ("逐篇对比" if zh else "Head-to-head comparisons", duels),
+        ("核心主张及对照" if zh else "Claims and comparisons", [
+            dossier.get("paper_core_claim"), *(dossier.get("key_strengths") or []),
+        ]),
+        ("待验证问题" if zh else "What to verify", [
+            *(dossier.get("key_weaknesses_and_gaps") or []),
+            dossier.get("fatal_flaw_reason") if dossier.get("fatal_flaw_severity") in {"major", "fatal"} else None,
+        ]),
+        ("盲审流程" if zh else "Review protocol", protocol),
+        ("占位符覆盖情况" if zh else "Masking coverage", masking),
+    ]
+    return [(title, [str(row) for row in rows if row]) for title, rows in sections if rows and any(rows)]
+
+
 def format_report_markdown(
     candidate_name: str,
     venue: str,
@@ -150,6 +246,26 @@ def format_report_markdown(
     oral_comparison: dict[str, Any] | None = None,
 ) -> str:
     """Render an easy-to-scan Markdown report with positioning badge, gauge, and actionable feedback."""
+    if protocol_audit and protocol_audit.get("unfinished"):
+        lines = [
+            f"# P-Accept · Unfinished draft comparison — {candidate_name}", "",
+            f"> {unfinished_summary(protocol_audit['unfinished'])}", "",
+            f"**{venue}** · {', '.join(ensemble_models or [rank_res.model])}", "",
+            f"| Dimension | Peer percentile | Mean rank of {rank_res.k_refs + 1} |",
+            "| :--- | ---: | ---: |",
+        ]
+        for dim in DIMENSIONS_V2:
+            if dim in rank_res.dim_percentiles:
+                lines.append(
+                    f"| {dim.replace('_', ' ').title()} | {rank_res.dim_percentiles[dim]:.1%} "
+                    f"| {rank_res.dim_mean_ranks[dim]:.2f} |"
+                )
+        for title, rows in unfinished_sections(
+            protocol_audit, cand_dossier, vars(rank_res), vars(pairwise_res) if pairwise_res else None,
+        ):
+            lines.extend(["", f"## {title}", "", *(f"- {row}" for row in rows)])
+        return "\n".join(lines) + "\n"
+
     pi_v = float(cal_pred["venue_accept_rate"])
     gamma = float(cal_pred.get("venue_noise_gamma", 1.0))
     noise_v, n_rev = venue_noise_info

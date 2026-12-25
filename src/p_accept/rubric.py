@@ -18,7 +18,7 @@ from pathlib import Path
 import re
 from typing import Any, Callable
 
-from p_accept.evaluators.base import BaseOfflineEvaluator, CheckpointStore
+from p_accept.evaluators.base import BaseOfflineEvaluator, CheckpointStore, review_system_prompt
 from p_accept.resources import bundled_path
 
 RUBRIC_PROMPT_VERSION = "v4_rubric"
@@ -1144,6 +1144,7 @@ def evaluate_paper_rubric(
     loaded = _load_cached_unified_rubric(checkpoint, ctx.cache_key, ctx.use_vision)
     if loaded is None:
         sys_prompt, user_prompt = render_unified_rubric_prompts(paper_text, use_vision=ctx.use_vision)
+        sys_prompt = review_system_prompt(evaluator, sys_prompt)
         if getattr(evaluator, "is_host_subagent", False):
             evaluator.queue_task(
                 cache_key=ctx.cache_key,
@@ -1404,6 +1405,7 @@ def evaluate_paper_ruler(
 
     if loaded is None:
         sys_prompt, user_prompt = render_ruler_stage_a_prompts(paper_text, use_vision=use_vision)
+        sys_prompt = review_system_prompt(evaluator, sys_prompt)
         if getattr(evaluator, "is_host_subagent", False):
             evaluator.queue_task(
                 cache_key=cache_key,
@@ -1914,7 +1916,12 @@ def evaluate_paper_v41(
                 loaded = None
 
     if loaded is None:
-        sys_prompt, user_prompt = render_v41_stage_a_prompts(paper_text, use_vision=use_vision)
+        # Draft images are isolated method diagrams. The standard vision
+        # addendum asks for visual evidence from full-page plots and tables.
+        sys_prompt, user_prompt = render_v41_stage_a_prompts(
+            paper_text, use_vision=use_vision and not getattr(evaluator, "unfinished", False),
+        )
+        sys_prompt = review_system_prompt(evaluator, sys_prompt)
         if getattr(evaluator, "is_host_subagent", False):
             evaluator.queue_task(
                 cache_key=cache_key,

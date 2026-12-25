@@ -72,6 +72,8 @@ const state = {
     refSelection: "topic_matched",
     refTopic: "",
     tokenMode: "save",
+    unfinished: false,
+    maskRatio: "",
     k: "",
     permutations: "",
     model: "auto",
@@ -229,6 +231,11 @@ function setDisconnected(disconnected) {
 }
 
 function handleActionError(err) {
+  if (err?.code === "MASK_RATIO_REQUIRED") {
+    showToast(t("noPlaceholders"), "error");
+    document.getElementById("inp-mask-ratio")?.focus();
+    return;
+  }
   if (isNetworkError(err)) {
     setDisconnected(true);
     showToast(t("serverDisconnected"), "error");
@@ -591,20 +598,32 @@ function buildVenueRefPoolField(otherPreset) {
   ]);
 }
 
-function buildEvalRequest({ allowProtocol = null, allowWeak = null } = {}) {
+// Hidden controls must not inject stale protocol overrides into a draft review.
+function effectiveForm() {
   const f = state.form;
+  if (!f.unfinished) return f;
+  return {
+    ...f, acceptRate: "", pairwiseAlpha: 0.35, noiseScaling: true,
+    oral: true, oralK: "", oralAwards: 3, recencyOffset: "",
+  };
+}
+
+function buildEvalRequest({ allowProtocol = null, allowWeak = null } = {}) {
+  const f = effectiveForm();
   const req = {
     candidate_id: state.candidate ? state.candidate.id : "",
     venue: activeVenueName(),
     year: f.year ? Number(f.year) : null,
     refs_id: state.refMode === "local" && state.uploadedRefPool ? state.uploadedRefPool.refs_id : null,
-    oral_refs_id: state.oralRefsId || null,
+    oral_refs_id: f.unfinished ? null : (state.oralRefsId || null),
     ...referenceSelection(),
     ref_topic: f.refTopic.trim(),
     ref_selection: f.refSelection,
     accept_rate: f.acceptRate !== "" ? Number(f.acceptRate) : null,
     main_page_limit: f.mainPageLimit !== "" ? Number(f.mainPageLimit) : null,
     token_mode: f.tokenMode,
+    unfinished: f.unfinished,
+    mask_ratio: f.unfinished && f.maskRatio !== "" ? Number(f.maskRatio) : null,
     k: f.k !== "" ? Number(f.k) : null,
     permutations: f.permutations !== "" ? Number(f.permutations) : null,
     model: f.model || "auto",
@@ -634,7 +653,7 @@ function buildCliPreviewString() {
   if (state.preflight && Array.isArray(state.preflight.cli_preview) && state.preflight.cli_preview.length) {
     return state.preflight.cli_preview.join(" ");
   }
-  const f = state.form;
+  const f = effectiveForm();
   const parts = ["p-accept", "evaluate"];
   parts.push("--candidate", state.candidate ? state.candidate.name : "<paper.pdf>");
   parts.push("--venue", activeVenueName());
@@ -644,6 +663,10 @@ function buildCliPreviewString() {
   if (refs.ref_year) parts.push("--ref-year", String(refs.ref_year));
   if (f.acceptRate !== "") parts.push("--accept-rate", String(f.acceptRate));
   if (f.tokenMode !== "save") parts.push("--token-mode", f.tokenMode);
+  if (f.unfinished) {
+    parts.push("--unfinished");
+    if (f.maskRatio !== "") parts.push("--mask-ratio", String(f.maskRatio));
+  }
   if (f.k !== "") parts.push("--k", String(f.k));
   if (f.permutations !== "") parts.push("--permutations", String(f.permutations));
   if (f.model && f.model !== "auto") parts.push("--model", f.model);
@@ -824,6 +847,7 @@ async function selectCandidateFile(file) {
     const rec = await api.uploadFile(file, { role: "candidate" });
     setDisconnected(false);
     state.candidate = rec;
+    state.preflight = null;
     state.blindPreview = null;
     state.peersResult = null;
     state.pageNum = 1;
@@ -841,6 +865,7 @@ async function registerCandidatePath(rawPath) {
     const rec = await api.registerPath(rawPath, "candidate");
     setDisconnected(false);
     state.candidate = rec;
+    state.preflight = null;
     state.blindPreview = null;
     state.peersResult = null;
     state.pageNum = 1;
@@ -858,6 +883,7 @@ async function runPageCheck() {
   try {
     state.pageCheckResult = await api.pageCheck(state.candidate.id, {
       venue: activeVenueName(),
+      unfinished: state.form.unfinished,
       year: state.form.year ? Number(state.form.year) : null,
       main_page_limit: state.form.mainPageLimit !== "" ? Number(state.form.mainPageLimit) : null,
     });
@@ -878,7 +904,10 @@ async function runBlindPreview() {
   renderConfigure();
   renderViewer();
   try {
-    state.blindPreview = await api.blindPreview(state.candidate.id);
+    const { candidate, form: { unfinished } } = state;
+    const preview = await api.blindPreview(candidate.id, unfinished);
+    if (candidate !== state.candidate || unfinished !== state.form.unfinished) return;
+    state.blindPreview = preview;
     setDisconnected(false);
     state.viewerTab = "blind";
     if (window.innerWidth <= 860) setMobilePane("specimen");
@@ -937,7 +966,7 @@ async function runPreflight() {
     setDisconnected(false);
     state.preflight = result;
     const ok = result.compliant && !result.requires_weak_override;
-    showToast(ok ? t("preflightOk") : t("preflightWarn"), ok ? "ok" : "");
+    showToast(preflightMessage(ok), ok ? "ok" : "");
     return result;
   } catch (err) {
     handleActionError(err);
@@ -1207,7 +1236,9 @@ function buildDiagnosticSummary() {
     const pos = cal.positioning || {};
     lines.push(
       `Report Venue: ${p.venue || ""} ${p.year || ""} (ref ${p.ref_venue || p.venue || ""} ${p.ref_year || ""})`.trim(),
-      `Verdict: ${pos.label || pos.tier_key || "N/A"} | P(Accept): ${fmtPct(cal.p_accept, 1)} | Single-Shot: ${fmtPct(cal.p_single_shot, 1)}`,
+      isUnfinished(p)
+        ? `Unfinished draft | Overall percentile: ${fmtPct(p.ranking?.dim_percentiles?.overall)}`
+        : `Verdict: ${pos.label || pos.tier_key || "N/A"} | P(Accept): ${fmtPct(cal.p_accept, 1)} | Single-Shot: ${fmtPct(cal.p_single_shot, 1)}`,
       `Pipeline: ${p.pipeline || "N/A"} | Evaluator: ${p.ranking?.model || "N/A"}`,
     );
   }
@@ -1465,6 +1496,36 @@ function buildManuscriptSection() {
     drop,
     quickPick,
     summary,
+    el("label", { class: "checkbox-row", style: "margin-top:12px;" }, [
+      el("input", {
+        type: "checkbox",
+        checked: state.form.unfinished,
+        disabled: state.busy.preflight || state.busy.start,
+        onchange: (ev) => {
+          state.form.unfinished = ev.target.checked;
+          state.preflight = null;
+          state.blindPreview = null;
+          state.pageCheckResult = null;
+          renderConfigure();
+          renderViewer();
+          runPageCheck();
+        },
+      }),
+      el("strong", { text: t("unfinishedMode") }),
+    ]),
+    state.form.unfinished ? el("div", { class: "field", style: "margin-top:8px;" }, [
+      el("div", { class: "field-hint", text: t("unfinishedHint") }),
+      el("label", { for: "inp-mask-ratio", text: t("maskRatioLabel") }),
+      el("input", {
+        id: "inp-mask-ratio", type: "number", min: "0", max: "1", step: "any",
+        value: state.form.maskRatio, placeholder: t("maskRatioAuto"),
+        oninput: (ev) => {
+          state.form.maskRatio = ev.target.value;
+          state.preflight = null;
+          updateCliPreviewDom();
+        },
+      }),
+    ]) : null,
     pcBanner,
   ]);
 }
@@ -1536,7 +1597,7 @@ function buildVenueSection() {
       }),
     ]) : null,
     buildVenueRefPoolField(otherPreset),
-    el("div", { class: "field" }, [
+    !state.form.unfinished && el("div", { class: "field" }, [
       el("label", { for: "inp-accept-rate" }, [subLabel(`${t("labelAcceptRate")} `, "π", "v", " (opt.)")]),
       el("input", {
         id: "inp-accept-rate",
@@ -1572,15 +1633,15 @@ function buildVenueSection() {
 
   return el("section", { class: "panel-section card-venue" }, [
     el("div", { class: "section-head" }, [
-      el("h2", { class: "section-title", text: t("secVenue") }),
+      el("h2", { class: "section-title", text: t(state.form.unfinished ? "labelVenue" : "secVenue") }),
       el("span", {
         class: "section-sub num",
         text: totalPapers ? `${totalConf} ${t("labelVenuesCount")} · ${totalPapers.toLocaleString()} ${t("labelPapersCount")}` : "",
       }),
     ]),
     grid,
-    icmlPoolChoice() ? el("p", { class: "field-hint", text: t("icmlPoolHint") }) : null,
-    readout,
+    !state.form.unfinished && icmlPoolChoice() ? el("p", { class: "field-hint", text: t("icmlPoolHint") }) : null,
+    !state.form.unfinished && readout,
     poolHint,
   ]);
 }
@@ -1621,8 +1682,8 @@ function buildRefsSection() {
         text: presetOptionLabel(p),
       }))),
     ]),
-    el("p", { class: "field-hint", style: "margin-top:6px;", text: t("otherPresetHint") }),
-    selectedOther?.provisional_top
+    !state.form.unfinished && el("p", { class: "field-hint", style: "margin-top:6px;", text: t("otherPresetHint") }),
+    !state.form.unfinished && selectedOther?.provisional_top
       ? el("p", { class: "field-hint", style: "margin-top:4px;", text: t("otherPresetProvisionalHint") })
       : null,
   ]) : null;
@@ -1839,26 +1900,41 @@ function buildAdvancedDetails() {
     el("summary", { text: t("secAdvanced") }),
     el("div", { class: "details-body" }, [
       el("div", { style: "display:grid; gap:8px; margin-bottom:12px;" }, [
-        chk("vision", "optVision"),
+        chk("vision", f.unfinished ? "optSchematics" : "optVision"),
         chk("pairwise", "optPairwise"),
         chk("swapPairwise", "optSwapPairwise"),
-        chk("noiseScaling", "optNoiseScaling"),
-        chk("oral", "optOral"),
+        !f.unfinished && chk("noiseScaling", "optNoiseScaling"),
+        !f.unfinished && chk("oral", "optOral"),
         chk("useCache", "optUseCache"),
       ]),
       el("div", { class: "field-grid-3" }, [
-        numField("pairwiseAlpha", "labelPairwiseAlpha", { step: "0.05", min: "0", max: "1" }),
+        !f.unfinished && numField("pairwiseAlpha", "labelPairwiseAlpha", { step: "0.05", min: "0", max: "1" }),
         numField("k", "labelKOverride", { min: "2", max: "30", placeholder: "Auto" }),
         numField("permutations", "labelMOverride", { min: "1", max: "9", placeholder: "Auto" }),
-        numField("oralK", "labelOralK", { min: "2", max: "20", placeholder: "Auto" }),
-        numField("oralAwards", "labelOralAwards", { min: "0", max: "10" }),
-        numField("recencyOffset", "labelRecencyOffset", { step: "0.05", placeholder: "Auto" }),
+        !f.unfinished && numField("oralK", "labelOralK", { min: "2", max: "20", placeholder: "Auto" }),
+        !f.unfinished && numField("oralAwards", "labelOralAwards", { min: "0", max: "10" }),
+        !f.unfinished && numField("recencyOffset", "labelRecencyOffset", { step: "0.05", placeholder: "Auto" }),
         numField("maxChars", "labelMaxChars", { min: "10000", step: "5000" }),
         numField("workers", "labelWorkers", { min: "1", max: "16" }),
         numField("seed", "labelSeed"),
       ]),
     ]),
   ]);
+}
+
+function preflightMessage(ok) {
+  if (!ok) return t("preflightWarn");
+  return t(state.form.unfinished ? "unfinishedReady" : "preflightOk");
+}
+
+function coveragePreview(coverage) {
+  if (!coverage) return null;
+  const missing = !coverage.placeholders && state.form.maskRatio === "";
+  const counts = `${t("pendingResults")} ${coverage.placeholders} / ${coverage.result_slots}`;
+  return el("div", { class: `banner ${missing ? "warn" : "info"}`, text: missing
+    ? t("noPlaceholders")
+    : `${counts} (${fmtPct(coverage.ratio)}). ${t("previewCoverageHint")}`,
+  });
 }
 
 function buildLaunchSection() {
@@ -1868,16 +1944,17 @@ function buildLaunchSection() {
     const ok = state.preflight.compliant && !state.preflight.requires_weak_override;
     statusBanner = el("div", {
       class: `banner ${ok ? "ok" : "warn"}`,
-      text: ok ? t("preflightOk") : t("preflightWarn"),
+      text: preflightMessage(ok),
     });
   }
   return el("section", { class: "panel-section card-launch" }, [
     el("div", { class: "section-head" }, [
       el("h2", { class: "section-title", text: t("secLaunch") }),
-      el("button", { type: "button", class: "btn-secondary", text: t("btnCopyCli"), onclick: () => copyText(cliStr) }),
+      el("button", { type: "button", class: "btn-secondary", text: t("btnCopyCli"), onclick: () => copyText(buildCliPreviewString()) }),
     ]),
     el("pre", { id: "cli-preview-box", class: "cli-box cli-code", text: cliStr }),
     statusBanner,
+    coveragePreview(state.preflight?.result_coverage),
     el("div", { class: "cta-bar" }, [
       el("button", {
         type: "button",
@@ -2030,6 +2107,10 @@ function stateLabel(st) {
 }
 
 // ---------- STATE 3: Verdict & Forensic Report ----------
+function isUnfinished(p) {
+  return p.review_mode === "unfinished" || Boolean(p.protocol_audit?.unfinished);
+}
+
 function renderReport() {
   const host = document.getElementById("view-report");
   if (!state.activeReport || !state.activeReport.payload) {
@@ -2044,16 +2125,41 @@ function renderReport() {
   }
   const p = state.activeReport.payload;
   const nodes = [
-    buildVerdictCard(p),
+    isUnfinished(p) ? buildUnfinishedCard(p) : buildVerdictCard(p),
     p.provisional_top ? el("p", { class: "panel-section", text: t("provisionalIclr") }) : null,
     buildDiagnosticsCard(p),
     buildReceiptAndSanityCard(p),
     (p.pairwise && Array.isArray(p.pairwise.anchor_details) && p.pairwise.anchor_details.length) ? buildPairwiseCard(p.pairwise) : null,
-    p.oral_comparison ? buildStage2Card(p.oral_comparison) : null,
+    !isUnfinished(p) && p.oral_comparison ? buildStage2Card(p.oral_comparison) : null,
     (Array.isArray(p.reference_pool) && p.reference_pool.length) ? buildCohortTableCard(p) : null,
     p.dossier ? buildDossierCard(p.dossier) : null,
   ];
   replacePaneContent(host, nodes);
+}
+
+function buildUnfinishedCard(p) {
+  const masking = p.protocol_audit?.unfinished || {};
+  const candidate = masking.candidate || {};
+  const rank = p.ranking || {};
+  const meta = [[p.venue, p.year].filter(Boolean).join(" "), rank.model].filter(Boolean);
+  const source = t(masking.ratio_source === "manual" ? "ratioManual" : "ratioMatched");
+  return el("section", { class: "panel-section card-verdict-luxury" }, [
+    el("div", { class: "verdict-crest-band" }, [
+      el("div", { class: "verdict-tier-deck tone-cobalt", text: t("unfinishedMode") }),
+      el("h2", { class: "verdict-title", text: p.candidate_title || p.candidate || "Manuscript" }),
+      el("p", { class: "verdict-subtitle num", text: meta.join(" · ") }),
+    ]),
+    el("div", { class: "verdict-body-pad" }, [
+      el("div", { class: "stat-strip" }, [
+        statCell(t("colMeanRank"), fmtNum(rank.dim_mean_ranks?.overall)),
+        statCell(t("overallPercentile"), fmtPct(rank.dim_percentiles?.overall)),
+        statCell(t("pendingResults"), `${candidate.placeholders ?? "-"} / ${candidate.result_slots ?? "-"}`),
+        statCell(source, fmtPct(masking.target_ratio)),
+      ]),
+      el("p", { class: "field-hint", text: t("unfinishedHint") }),
+      ...(masking.warnings || []).map((text) => el("div", { class: "banner warn", text })),
+    ]),
+  ]);
 }
 
 function buildVerdictCard(p) {
@@ -2141,16 +2247,17 @@ function statCell(label, val) {
 function buildDiagnosticsCard(p) {
   const vhBox = el("div", { class: "viz-box" });
   const dimBox = el("div", { class: "viz-box" });
-  renderVhQuadrant(vhBox, p, vizOpts());
+  if (!isUnfinished(p)) renderVhQuadrant(vhBox, p, vizOpts());
   renderDimensionDotPlot(dimBox, p.ranking || {}, vizOpts());
   return el("section", { class: "panel-section card-diagnostics" }, [
     el("div", { class: "section-head" }, [el("h2", { class: "section-title", text: t("secDimensions") })]),
-    el("div", { class: "viz-grid-2" }, [vhBox, dimBox]),
+    isUnfinished(p) ? dimBox : el("div", { class: "viz-grid-2" }, [vhBox, dimBox]),
   ]);
 }
 
 function buildReceiptAndSanityCard(p) {
   const audit = p.protocol_audit || {};
+  const schematics = audit.unfinished?.schematics;
   const prov = audit.provenance_counts || {};
   const provStr = Object.entries(prov).filter(([, v]) => v != null && v !== 0).map(([k, v]) => `${k}: ${v}`).join(" · ");
   const receiptCells = [
@@ -2183,6 +2290,10 @@ function buildReceiptAndSanityCard(p) {
       el("span", { class: `status-mark ${audit.compliant ? "emerald" : "amber"}`, text: audit.status_label || (audit.compliant ? "VERIFIED" : "OVERRIDE") }),
     ]),
     receipt,
+    schematics ? el("p", {
+      class: "field-hint num",
+      text: `${t("diagramCounts")} ${schematics.candidate} / ${schematics.peers}`,
+    }) : null,
     provStr ? el("p", { class: "field-hint num", style: "margin:8px 0 0;", text: `Provenance: ${provStr}` }) : null,
     sanityBlock,
   ]);
@@ -2263,9 +2374,11 @@ function buildStage2Card(s2) {
 
 function buildCohortTableCard(p) {
   const ranks = p.ranking?.ref_mean_ranks_overall || {};
+  const coverage = new Map((p.protocol_audit?.unfinished?.peers || []).map((peer) => [peer.paper_id, peer]));
   const enriched = p.reference_pool.map((r) => ({
     ...r,
     blind_mean_rank: r.blind_mean_rank ?? ranks[r.paper_id] ?? null,
+    coverage: coverage.get(r.paper_id),
   }));
   return el("section", { class: "panel-section card-cohort" }, [
     el("div", { class: "section-head" }, [el("h2", { class: "section-title", text: t("secCohort") })]),
@@ -2288,10 +2401,12 @@ function resolvePeerSource(r) {
 
 function buildPeerTable(rows, { showMeanRank = false } = {}) {
   const hasPages = rows.some((r) => r.pages != null);
+  const hasCoverage = rows.some((r) => r.coverage);
   const headCols = [t("colRank"), t("colPaper"), t("colTier"), t("colSim")];
   if (hasPages) headCols.push(t("colPages"));
   headCols.push(t("colProvenance"));
   if (showMeanRank) headCols.push(t("colMeanRank"));
+  if (hasCoverage) headCols.push(t("colMaskedRatio"));
   const thead = el("thead", null, el("tr", null, headCols.map((c) => el("th", { text: c }))));
   const tbody = el("tbody", null, rows.map((r, i) => {
     const src = resolvePeerSource(r);
@@ -2316,6 +2431,7 @@ function buildPeerTable(rows, { showMeanRank = false } = {}) {
     if (hasPages) cells.push(el("td", { class: "num", text: r.pages != null ? String(r.pages) : "-" }));
     cells.push(el("td", null, sourceNode));
     if (showMeanRank) cells.push(el("td", { class: "num", text: r.blind_mean_rank != null ? fmtNum(r.blind_mean_rank, 2) : "-" }));
+    if (hasCoverage) cells.push(el("td", { class: "num", text: r.coverage?.result_slots ? fmtPct(r.coverage.ratio) : "-" }));
     return el("tr", null, cells);
   }));
   return el("div", { class: "table-wrap" }, el("table", { class: "data-table" }, [thead, tbody]));
@@ -2604,13 +2720,14 @@ function renderBlindViewer(tools, body) {
     bp.main_body_pages != null ? statCell(t("mainBodyLabel"), String(bp.main_body_pages)) : null,
     bp.redacted_chars != null ? statCell(t("redactedChars"), String(bp.redacted_chars)) : null,
     bp.raw_chars != null ? statCell(t("rawChars"), String(bp.raw_chars)) : null,
-    montages.length > 0 ? statCell("Montages", String(montages.length)) : null,
+    bp.result_coverage ? statCell(t("schematics"), String(montages.length)) :
+      (montages.length > 0 ? statCell("Montages", String(montages.length)) : null),
   ].filter(Boolean);
 
   const montageGrid = montages.length ? el("div", { class: "montage-grid" }, montages.map((mid, idx) => el("figure", { class: "montage-card", style: "margin:0;" }, [
     createSafeMediaImage({
       src: api.fileContentUrl(mid),
-      alt: `Blind-masked page montage ${idx + 1}`,
+      alt: `${bp.result_coverage ? t("schematics") : "Blind-masked page montage"} ${idx + 1}`,
       loadingText: t("loadingPage"),
       onRetry: () => renderViewer(),
     }),
@@ -2629,6 +2746,7 @@ function renderBlindViewer(tools, body) {
   body.appendChild(el("div", { class: "blind-preview-pane" }, [
     el("div", { class: `banner ${bp.leakage_passed ? "ok" : "warn"}`, text: bp.leakage_passed ? t("blindPassed") : t("blindFailed") }),
     blindStats.length ? el("div", { class: "stat-strip" }, blindStats) : null,
+    coveragePreview(bp.result_coverage),
     montageGrid,
     excerptBlock,
   ]));

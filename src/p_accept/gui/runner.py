@@ -59,6 +59,7 @@ def build_evaluate_argv(
         "--workers", str(req.workers),
         "--seed", str(req.seed),
     ]
+    args += req.unfinished_args()
     if req.year is not None:
         args += ["--year", str(req.year)]
     if req.ref_venue:

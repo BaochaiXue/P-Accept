@@ -82,6 +82,7 @@ class PdfService:
         venue: str,
         year: int | None = None,
         main_page_limit: int | None = None,
+        unfinished: bool = False,
     ) -> dict[str, Any]:
         """Compare PDF main-body page count against the venue page-limit gate (`limit - 2`)."""
         limit = main_page_limit if main_page_limit is not None else lookup_venue_page_limit(venue, year=year)
@@ -108,13 +109,16 @@ class PdfService:
             }
         lim = int(limit)
         gate = lim - 2
-        will_reject = main_body < gate
+        will_reject = main_body < gate and not unfinished
         if will_reject:
             status = "reject"
             msg = (
                 f"Main body (~{main_body} pp, {total} total) is below the {venue} reject gate "
                 f"({gate} pp = limit {lim} − 2); evaluation will exit at 0 LLM tokens."
             )
+        elif main_body < gate:
+            status = "warn"
+            msg = f"The main body is shorter than {gate} pages. Unfinished drafts can still be compared."
         elif main_body > lim:
             status = "warn"
             msg = (

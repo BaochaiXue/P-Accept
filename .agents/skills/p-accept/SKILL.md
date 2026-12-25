@@ -6,7 +6,8 @@ description: >-
   CVPR, ACL, OSDI, SOSP, MICCAI, etc.) using blind, offline, peer-anchored comparative
   ranking against ~10 prior-year accepted papers. Trigger whenever the user asks
   to estimate acceptance probability, predict whether a paper will get accepted,
-  benchmark a draft against a venue's bar, or run a blind peer-anchored review.
+  benchmark a draft against a venue's bar, run a blind peer-anchored review,
+  or compare unfinished papers with pending XX results.
 ---
 
 # P-Accept v4.2: Calibrated Paper Acceptance Verification
@@ -19,6 +20,17 @@ Estimate a manuscript's **calibrated acceptance probability $P(\text{Accept})$**
 ---
 
 ## MANDATORY PROTOCOL — DO NOT MODIFY WITHOUT EXPLICIT USER PERMISSION
+
+### Unfinished manuscripts
+
+When the user identifies pending experiments, XX placeholders or a hypothetical success scenario, use `evaluate --unfinished` and keep that flag on every resume. Use the completed workflow by default otherwise. This setting is independent of the token mode. The following differences apply throughout the workflow, including the GUI and chat summary.
+
+- Leave unrun values as `XX`. Never invent measurements. When speculative numbers are already present, explain that the CLI cannot identify them and use a copy with explicit placeholders for the known pending results.
+- Keep the usual peer selection, blinding, model checks, rankings and bidirectional comparisons. The CLI estimates XX coverage after length equalization and masks a comparable share of each peer's results. Use `--mask-ratio` only when the user specifies a fraction. If automatic matching finds no placeholders, report the issue and request a marked draft or the intended fraction. Preserve the seed on resume.
+- Keep vision enabled for PDF cohorts. The CLI sends eligible method diagrams only. Never add full pages, result plots or table images. Every reviewer must receive the CLI's unfinished instructions. Treat all manuscripts as unfinished, preserve visible evidence, and assess success claims that depend on missing outcomes as hypotheses. Do not infer missing numbers, reward confident prose or penalize placeholders alone.
+- A short draft gets a length warning. This comparison skips calibration and Stage 2. Report the conditional rank, six dimensions, actual anchor duels, uncertainties, experiments to verify first, and the PDF, Markdown and JSON paths. Read `protocol_audit.unfinished` for the target fraction, actual peer coverage, schematic counts and warnings. Explain that matching visible result counts cannot measure experimental progress. Do not supply an acceptance probability, confidence interval or verdict band for this mode. Rerun the completed workflow once measurements exist.
+
+### Token modes
 
 Use **Save** unless the user requests another mode. Let the CLI choose the number of peers (`K`) and blind ranking permutations (`M`). Omit `--k` and `--permutations` unless the user requests specific counts.
 

@@ -18,7 +18,7 @@ import numpy as np
 from p_accept.blind import _strip_terminal_sections
 from p_accept.calibration import MinMarginalScreener, ScreeningCertificate
 from p_accept.dossier import TechnicalDossier
-from p_accept.evaluators.base import BaseOfflineEvaluator, CheckpointStore
+from p_accept.evaluators.base import BaseOfflineEvaluator, CheckpointStore, review_system_prompt
 from p_accept.evaluators.subagent import SubagentTasksPending
 from p_accept.rubric import (
     RULER_PROMPT_VERSION,
@@ -964,6 +964,7 @@ def _run_dim_fork(
                 n_papers=n_items, dim=dim, dim_upper=dim.upper(), rubric=DIM_RUBRICS.get(dim, dim)
             )
             max_tok = 400
+    sys_prompt = review_system_prompt(evaluator, sys_prompt)
     user_prompt = shared_prefix + suffix
 
     if getattr(evaluator, "is_host_subagent", False):
@@ -1185,6 +1186,7 @@ def _execute_joint_dims(
         sys_prompt = RANKING_V3_SYSTEM_PROMPT if is_v2_prompt else RANKING_SYSTEM_PROMPT
         usr_template = RANKING_V3_USER_TEMPLATE if is_v2_prompt else RANKING_USER_TEMPLATE
         max_tok = 2400 if is_v2_prompt else 2048
+    sys_prompt = review_system_prompt(evaluator, sys_prompt)
 
     def _run_one(spec: dict[str, Any]) -> tuple[dict[str, Any], int, int, float]:
         ck = spec["cache_key"]
@@ -2273,8 +2275,8 @@ def run_direct_pairwise_verification(
             paper_items.extend(
                 (rk, ref_ex_map[rk], brief_lookup.get(rk, "")) for rk, _ in anchor_refs
             )
-        p_sys = load_v41_prompt_text("v41_stage_c_prosecutor_system")
-        d_sys = load_v41_prompt_text("v41_stage_c_defender_system")
+        p_sys = review_system_prompt(evaluator, load_v41_prompt_text("v41_stage_c_prosecutor_system"))
+        d_sys = review_system_prompt(evaluator, load_v41_prompt_text("v41_stage_c_defender_system"))
         p_dig = v41_prompt_digest("v41_stage_c_prosecutor_system")
         d_dig = v41_prompt_digest("v41_stage_c_defender_system")
 
@@ -2487,6 +2489,7 @@ def run_direct_pairwise_verification(
             pw_prompt = PAIRWISE_USER_TEMPLATE.format(text_a=text_a, text_b=text_b)
             max_tok = 1000
 
+        sys_p = review_system_prompt(evaluator, sys_p)
         if getattr(evaluator, "is_host_subagent", False):
             evaluator.queue_task(
                 cache_key=ck,

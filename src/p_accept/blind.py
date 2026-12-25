@@ -16,6 +16,8 @@ from typing import Any
 
 import pymupdf
 
+from p_accept.unfinished import UnfinishedReview
+
 # ---------------------------------------------------------------------------
 # Leakage audit patterns (must have ZERO matches after sanitization)
 # ---------------------------------------------------------------------------
@@ -185,6 +187,7 @@ class SealedPool:
     papers: list[BlindedPaper]
     key_map: dict[str, dict[str, Any]]  # anon_id -> ground truth info
     candidate_anon_id: str | None = None
+    unfinished: dict[str, Any] | None = None
 
     def save(self, arena_dir: str | Path, sealed_dir: str | Path | None = None) -> tuple[Path, Path]:
         """Write blind papers to `arena_dir` and sealed ground-truth map to `sealed_dir`."""
@@ -202,6 +205,7 @@ class SealedPool:
                 {
                     "candidate_anon_id": self.candidate_anon_id,
                     "key_map": self.key_map,
+                    **({"unfinished": self.unfinished} if self.unfinished else {}),
                 },
                 indent=2,
                 ensure_ascii=False,
@@ -1087,6 +1091,7 @@ def create_sealed_pool(
     include_title: bool = False,
     strict: bool = True,
     preserve_technical_appendix: bool = True,
+    unfinished: UnfinishedReview | None = None,
 ) -> SealedPool:
     """Cryptographically shuffle candidate + reference papers and seal the identity map."""
     items: list[tuple[bool, RawPaper]] = [(False, r) for r in references]
@@ -1125,10 +1130,23 @@ def create_sealed_pool(
         if is_cand:
             candidate_anon_id = anon_id
 
+    if unfinished is not None:
+        if candidate_anon_id is None:
+            raise ValueError("Unfinished comparisons require a candidate.")
+        draft = next(p for p in blinded_papers if p.anon_id == candidate_anon_id)
+        peers = {key_map[p.anon_id]["paper_id"]: p for p in blinded_papers if p is not draft}
+        masked = unfinished.prepare(draft.blind_text, {pid: p.blind_text for pid, p in peers.items()})
+        for pid, text in masked.items():
+            paper = peers[pid]
+            paper.blind_text = text
+            paper.char_count = len(text)
+            key_map[paper.anon_id]["char_count"] = len(text)
+
     return SealedPool(
         papers=blinded_papers,
         key_map=key_map,
         candidate_anon_id=candidate_anon_id,
+        unfinished=unfinished.audit if unfinished is not None else None,
     )
 
 
@@ -1620,6 +1638,113 @@ def _paste_tile_preserve_aspect(im: Any, tw: int, th: int) -> Any:
     nw, nh = max(1, int(round(im.width * scale))), max(1, int(round(im.height * scale)))
     tile.paste(im.resize((nw, nh), Image.Resampling.LANCZOS), ((tw - nw) // 2, (th - nh) // 2))
     return tile
+
+
+_SCHEMATIC_RE = re.compile(
+    r"(?i)\b(?:overview|schematic|architectur(?:e|al)|framework|pipeline|work\s*flow|flow\s*chart|"
+    r"(?:block|system|method|flow)\s+diagram|system\s+design|method\s+illustration|"
+    r"illustration\s+of\s+(?:our|the)\s+(?:proposed\s+)?(?:model|method|system))\b"
+)
+_DATA_FIGURE_RE = re.compile(
+    r"(?i)[%±‰]|\b(?:XX\d*|tables?|results?|experiments?|performance|comparison|ablation|evaluation|"
+    r"benchmarks?|accuracy|metrics?|scores?|error\s+rate|WER|AUC|BLEU|F1|PSNR|RMSE|latency|throughput|"
+    r"improvements?|gains?|speedup|outperforms?|percent(?:age)?s?|mean|variance|confidence|"
+    r"plots?|charts?|curves?|bars?|scatter|histograms?|heat\s*maps?|x-axis|y-axis|whiskers?)\b"
+)
+
+
+def _has_plot_axes(page: pymupdf.Page, crop: pymupdf.Rect) -> bool:
+    """Also reject vector axes when tick labels have been converted to outlines."""
+    bottom_lefts, bottom_ends = set(), set()
+    for drawing in page.get_drawings():
+        if not drawing.get("color") or any(item[0] != "l" for item in drawing["items"]):
+            continue
+        for item in drawing["items"]:
+            a, b = item[1:3]
+            if not (crop.contains(a) and crop.contains(b)):
+                continue
+            if abs(a.y - b.y) < 0.5 and abs(a.x - b.x) > 24:
+                bottom_lefts.add((round(min(a.x, b.x)), round(a.y)))
+            if abs(a.x - b.x) < 0.5 and abs(a.y - b.y) > 24:
+                bottom_ends.add((round(a.x), round(max(a.y, b.y))))
+    return any((x + dx, y + dy) in bottom_ends
+               for x, y in bottom_lefts for dx in (-1, 0, 1) for dy in (-1, 0, 1))
+
+
+def _is_schematic(caption: str, labels: str) -> bool:
+    """Require an explicit diagram caption and inspectable labels, with no outcome cues."""
+    if not _SCHEMATIC_RE.search(caption) or not re.search(r"[a-zA-Z]{2,}", labels):
+        return False
+    if re.search(r"(?i)@|\b(?:anonymous|authors?|affiliations?|university|institute|department|copyright)\b", labels):
+        return False
+    text = caption + "\n" + labels
+    if _DATA_FIGURE_RE.search(text):
+        return False
+    # Keep layer indices and model sizes such as 1.7B. Reject other free-standing
+    # numbers, including a single tick, score or data label in a mixed panel.
+    text = re.sub(r"(?i)\b(?:step|stage|block|phase|layer|module)\s*\d+\b", "", text)
+    text = re.sub(r"\b\d+(?:\.\d+)?[BM]\b", "", text)
+    return not re.search(r"\b\d", text)
+
+
+def render_blind_schematics(
+    pdf_path: str | Path, out_dir: str | Path, *, max_figures: int = 3
+) -> list[Path]:
+    """Render isolated vector method diagrams for unfinished review, with no page fallback.
+
+    The ordinary page montage would reveal masked values. Skip ambiguous or mixed
+    panels and all embedded bitmaps, whose labels cannot be audited as PDF text.
+    Captions help classify figures, but only the figure itself is sent as pixels.
+    """
+    from p_accept.figures import CAPTION_RE, find_figures
+
+    if max_figures <= 0:
+        return []
+    paths: list[Path] = []
+    with pymupdf.open(str(pdf_path)) as doc:
+        figures, _ = find_figures(doc)
+        if not figures:
+            return []
+        first_y = min((fig.bbox[1] for fig in figures if fig.page == 0), default=None)
+        authors = _extract_pdf_known_authors(doc, _page_text_blocks(doc[0]), first_y)
+        author_pats = [pat for author in authors if (pat := _author_pattern(author))]
+        for fig in figures:
+            page = doc[fig.page]
+            if page.rotation or fig.other_text:
+                continue
+            blocks = _page_text_blocks(page)
+            # Two-column LaTeX can split a bold first line from its continuation.
+            cap = pymupdf.Rect(fig.caption_bbox)
+            caption = CAPTION_RE.sub("", fig.caption)
+            for box, text in sorted(blocks, key=lambda item: item[0].y0):
+                if abs(box.x0 - cap.x0) < 8 and -3 <= box.y0 - cap.y1 <= 4:
+                    caption += " " + text
+                    cap |= box
+            crop = pymupdf.Rect(fig.bbox)
+            if crop.y0 < page.rect.height * 0.08 - 5:  # allow the detector's 5pt padding
+                continue
+            crop.y1 -= 1  # exclude the caption, including pixel rounding
+            crop.y0 = max(crop.y0, page.rect.height * 0.08)
+            if not _is_schematic(caption, page.get_text("text", clip=crop)):
+                continue
+            if any(crop.intersects(pymupdf.Rect(im["bbox"])) for im in page.get_image_info()):
+                continue
+            if _has_plot_axes(page, crop):
+                continue
+            ctx = _build_page0_context(page, author_pats, blocks, ([crop], []))
+            if not _crop_passes_page0_guardrails(ctx, crop, None, [crop]):
+                continue
+            sensitive, badges = _collect_sensitive_text_rects(page, page.rect, author_pats=author_pats)
+            if any(crop.intersects(rect) for rect in sensitive + badges):
+                continue
+            # No document metadata, annotations, page number or source filename.
+            out = Path(out_dir) / f"page_m{len(paths) + 1}.jpg"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            page.get_pixmap(dpi=144, clip=crop, annots=False).save(str(out), jpg_quality=90)
+            paths.append(out)
+            if len(paths) >= max_figures:
+                break
+    return paths
 
 
 def render_blind_page_montages(

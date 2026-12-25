@@ -15,7 +15,7 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
-from p_accept.evaluators.base import BaseOfflineEvaluator, CheckpointStore
+from p_accept.evaluators.base import BaseOfflineEvaluator, CheckpointStore, review_system_prompt
 from p_accept.rubric import (
     RUBRIC_PROMPT_VERSION,
     RULER_PROMPT_VERSION,
@@ -977,6 +977,7 @@ def extract_dossier(
         usr_p = DOSSIER_USER_TEMPLATE.format(blind_text=neutral_text)
         max_tok = 1600
 
+    sys_p = review_system_prompt(evaluator, sys_p)
     if getattr(evaluator, "is_host_subagent", False):
         evaluator.queue_task(
             cache_key=cache_key,

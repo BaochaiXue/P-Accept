@@ -1908,3 +1908,82 @@ def test_step1_page_limit_pinning_and_direct_reject(tmp_path: Path, monkeypatch)
             ])
         )
     assert reached["called"] is True
+
+
+def test_unfinished_ensemble_uses_only_masked_inputs_and_skips_calibration(tmp_path, monkeypatch):
+    cand = _make_v41_pdf(
+        tmp_path / "draft.pdf", "A Draft\nAbstract\nSparse quantization kernel. Accuracy XX% vs 72.3%.",
+        n_pages=1,
+    )
+    refs = tmp_path / "refs"
+    refs.mkdir()
+    for i in range(10):
+        _make_v41_pdf(
+            refs / f"peer_{i}.pdf",
+            f"Peer {i}\nAbstract\nKernel_{i} sparse quantization method. Accuracy 88.1234%.\n",
+        )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A full-page image, calibrator or Stage 2 must not run.")
+
+    for name in ("render_blind_page_montages", "load_calibrator", "_score_stage_d", "_run_stage2_oral_cohort"):
+        monkeypatch.setattr(cli_mod, name, forbidden)
+
+    def render_schematic(source, directory, *, max_figures):
+        directory.mkdir()
+        path = directory / "page_m1.jpg"
+        path.write_bytes(b"schematic")
+        return [path]
+
+    monkeypatch.setattr(cli_mod, "render_blind_schematics", render_schematic)
+    seen = []
+
+    class Reviewer(BaseOfflineEvaluator):
+        provider = "mock"
+        supports_vision = True
+
+        def __init__(self, model):
+            self.model = model
+
+        def complete_json(self, system_prompt, user_prompt, **kwargs):
+            assert "UNFINISHED REVIEW MODE" in system_prompt
+            assert "88.1234" not in user_prompt
+            assert "target_ratio" not in user_prompt
+            if "MANUSCRIPT TEXT:" in user_prompt:
+                assert Path(kwargs["image_paths"][0]).read_bytes() == b"schematic"
+                assert "ATTACHED VISUAL PAGES" not in user_prompt
+                assert "Accuracy XX%" in user_prompt
+                seen.append((self.model, "72.3%" in user_prompt))
+                parsed = _sample_v41_stage_a_payload()
+            elif "Blind Evidence Prosecutor" in system_prompt:
+                parsed = {"charges": []}
+            elif "Evidence-Bound Manuscript Defender" in system_prompt:
+                parsed = {"resolutions": []}
+            elif "[Paper_A]" in user_prompt:
+                assert "Accuracy XX%" in user_prompt
+                parsed = {
+                    "value_comparison": "V", "credibility_comparison": "H", "routing_override_note": "None",
+                    "winner": "A", "verdict_reason": "Design comparison.",
+                }
+            else:
+                parsed = {"ranking": re.findall(r"\[(Paper_\d+)\]", user_prompt)}
+            return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed=parsed)
+
+    monkeypatch.setattr(cli_mod, "create_evaluator", lambda spec, **kw: Reviewer(spec))
+    out = tmp_path / "draft-review.md"
+    models = ("codex:gpt-6.3-astra", "claude:opus-5.6")
+    assert cli_mod.main([
+        "evaluate", "--unfinished", "--candidate", str(cand), "--refs-dir", str(refs),
+        "--venue", "ICLR", "--main-page-limit", "9", "--model", models[0], "--ensemble-model", models[1],
+        "--no-cache", "--no-pdf", "--out", str(out),
+    ]) == 0
+    for model in models:
+        assert seen.count((model, True)) == 1 and seen.count((model, False)) == 10
+    data = json.loads(out.with_suffix(".json").read_text())
+    assert data["review_mode"] == "unfinished"
+    assert data["calibration"] == {"status": "not_calibrated", "reason": "unfinished"}
+    audit = data["protocol_audit"]
+    assert audit["unfinished"]["target_ratio"] == 0.5
+    assert audit["unfinished"]["schematics"] == {"candidate": 1, "peers": 10}
+    assert len(data["pairwise"]["anchor_details"]) == 3
+    assert "Short draft" in out.read_text() and "P(Accept)" not in out.read_text()

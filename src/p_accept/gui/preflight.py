@@ -9,7 +9,7 @@ from typing import Any
 from p_accept.cli import lookup_venue_page_limit, lookup_venue_params
 from p_accept.evaluators.discovery import resolve_evaluator_spec
 from p_accept.gui.catalog import compute_arbuzov_gamma
-from p_accept.gui.contracts import EvaluationRequest
+from p_accept.gui.contracts import EvaluationRequest, GuiError
 from p_accept.gui.files import FileRegistry
 from p_accept.gui.pdf import PdfService
 from p_accept.protocol import (
@@ -19,6 +19,7 @@ from p_accept.protocol import (
     validate_protocol_args,
 )
 from p_accept.sanity import classify_evaluator_model, validate_model_gate
+from p_accept.unfinished import MaskingError, UnfinishedReview
 
 
 class PreflightService:
@@ -59,6 +60,7 @@ class PreflightService:
             venue=req.venue,
             year=req.year,
             main_page_limit=eff_limit,
+            unfinished=req.unfinished,
         )
 
         warnings = _collect_warnings(req, model_info=model_info, page_check=page_check, resolved_model=resolved_model)
@@ -73,7 +75,7 @@ class PreflightService:
             refs_name=self._files.public_record(req.refs_id)["name"] if req.refs_id else None,
             oral_refs_name=self._files.public_record(req.oral_refs_id)["name"] if req.oral_refs_id else None,
         )
-        return {
+        result = {
             "cli_preview": cli_preview,
             "compliant": (not protocol_devs and not model_devs),
             "protocol_deviations": protocol_devs,
@@ -97,8 +99,19 @@ class PreflightService:
             "model_tier": model_info["tier"],
             "effective_k": eff_k,
             "effective_permutations": eff_perms,
-            "effective_oral_k": eff_oral_k,
+            "effective_oral_k": 0 if req.unfinished else eff_oral_k,
         }
+        if req.unfinished:
+            preview = self._files.generate_blind_preview(
+                req.candidate_id, unfinished=True, max_chars=req.max_chars, max_montages=0
+            )
+            coverage = preview["result_coverage"]
+            try:
+                UnfinishedReview(req.seed, req.mask_ratio).target_for(coverage)
+            except MaskingError as exc:
+                raise GuiError(400, "MASK_RATIO_REQUIRED", str(exc), field="mask_ratio") from exc
+            result["result_coverage"] = coverage
+        return result
 
 
 def _explicit_models(req: EvaluationRequest) -> list[str]:
@@ -124,6 +137,8 @@ def _to_cli_namespace(
         ref_venue=req.ref_venue,
         ref_selection=req.ref_selection,
         token_mode=req.token_mode,
+        unfinished=req.unfinished,
+        mask_ratio=req.mask_ratio,
         k=eff_k,
         permutations=eff_perms,
         pipeline="v2",
@@ -185,6 +200,7 @@ def _build_cli_preview(
         cmd += ["--main-page-limit", str(req.main_page_limit)]
     if req.token_mode != "save":
         cmd += ["--token-mode", req.token_mode]
+    cmd += req.unfinished_args()
     if req.k is not None:
         cmd += ["--k", str(req.k)]
     if req.permutations is not None:

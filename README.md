@@ -101,6 +101,25 @@ Prefer a guided setup? Run `p-accept gui --port 0 --open --background` for the l
 
 **Before reviewing an unpublished draft**, check your model provider. Automatic selection can use a configured API and consume paid quota. Blinding happens locally, but a cloud evaluator receives manuscript content, which can include page images. You can select a provider explicitly with `--model`.
 
+### Compare unfinished papers with pending results
+
+Select **Unfinished draft** in the workbench or use the command below. Leave unmeasured values as `XX`, `XX%` or `mean ± XX`. Replace any speculative numbers first. The tool cannot distinguish a plausible invented number from a measured value.
+
+```bash
+p-accept evaluate --unfinished --candidate ./draft.pdf --venue ICML --year 2027 --out ./draft-review.pdf
+```
+
+- After blinding and length equalization, eight detected measurements and two pending values give a 20% target. Each peer gets approximately that fraction hidden in its review text. Existing placeholders count toward the target. Identically written result values within a paper are masked together. Reuse the same `--seed` to reproduce the masks. Source PDFs stay intact.
+- Vision reviewers can see isolated method overviews, architectures and workflows. The filter requires an English figure caption and inspectable vector labels. It withholds full pages, result plots, tables, mixed panels, bitmaps and ambiguous figures. Extracted table text follows the same masking rule as prose.
+- Every reviewer at every stage treats **all** papers as unfinished. Claims that depend on missing results remain hypotheses. Reviewers must never fill in numbers or score the presence of `XX` itself. They compare contributions, study design, visible evidence and remaining risks.
+- Reports show six comparative ranks, anchor duels and masking coverage for each peer. Short drafts get a length warning. The current calibrators were fitted on completed papers, so this mode omits acceptance probabilities, verdict bands and Stage 2. Omit `--unfinished` for the usual completed review.
+
+The heuristic counts **visible result values**. PDF extraction, truncation, table layout and repetition can change this estimate. It cannot measure experimental progress or ensure that missing evidence matters equally across papers. If no `XX` is detected, the CLI asks for an explicit peer target such as `--mask-ratio 0.25` (greater than 0 and at most 1). Preview the actual masks on local peers without calling a model using the following command. The audit and identity mapping stay in the separate `arena_sealed/sealed_manifest.json`.
+
+```bash
+p-accept blind --unfinished --candidate ./draft.pdf --refs-dir ./refs --out-dir ./arena
+```
+
 ### Check your figures
 
 ```bash

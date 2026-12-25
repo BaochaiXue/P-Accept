@@ -27,6 +27,7 @@ from p_accept.blind import (
     compute_equalized_cohort_budget,
     create_sealed_pool,
     render_blind_page_montages,
+    render_blind_schematics,
 )
 from p_accept.calibration import (
     DEFAULT_FORWARD_YEAR_RECENCY_OFFSET,
@@ -128,6 +129,7 @@ from p_accept.protocol import (
 )
 from p_accept.report import format_report_markdown
 from p_accept.resources import bundled_path
+from p_accept.unfinished import MaskingError, UnfinishedReview, result_coverage
 from p_accept.rubric import (
     V41_PROMPT_VERSION,
     reconcile_v41_fatal_flaw_severity,
@@ -444,21 +446,49 @@ def cmd_fetch_refs(args: argparse.Namespace) -> int:
     return 1
 
 
+def _unfinished_review(args: argparse.Namespace) -> UnfinishedReview | None:
+    ratio = getattr(args, "mask_ratio", None)
+    if getattr(args, "unfinished", False):
+        return UnfinishedReview(seed=args.seed, mask_ratio=ratio)
+    if ratio is not None:
+        raise MaskingError("--mask-ratio requires --unfinished.")
+    return None
+
+
+def _print_mask_audit(audit: dict[str, Any]) -> None:
+    c = audit["candidate"]
+    print(
+        f"[Unfinished] Draft XX values: {c['placeholders']}/{c['result_slots']} visible result slots. "
+        f"Peer target: {audit['target_ratio']:.1%} ({audit['ratio_source']})."
+    )
+    for warning in audit["warnings"]:
+        print(f"[Unfinished] {warning}", file=sys.stderr)
+
+
 def cmd_blind(args: argparse.Namespace) -> int:
+    try:
+        unfinished = _unfinished_review(args)
+    except MaskingError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     cand = _load_candidate(Path(args.candidate))
     refs = load_local_pdf_dir(Path(args.refs_dir), venue=args.venue or "", limit=args.k)
     if not refs:
         print(f"No PDF reference papers found in {args.refs_dir}", file=sys.stderr)
         return 1
 
-    pool = create_sealed_pool(
-        cand,
-        refs,
-        max_body_chars=args.max_chars,
-        include_title=False,
-        strict=True,
-        preserve_technical_appendix=True,
-    )
+    max_chars = args.max_chars
+    if unfinished is not None:
+        max_chars, _ = compute_equalized_cohort_budget(
+            refs, max_body_chars=max_chars, preserve_technical_appendix=True
+        )
+    try:
+        pool = create_sealed_pool(cand, refs, max_body_chars=max_chars, unfinished=unfinished)
+    except MaskingError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    if unfinished is not None:
+        _print_mask_audit(unfinished.audit)
     arena, manifest = pool.save(args.out_dir, args.sealed_dir)
     print(f"Blinded & shuffled {len(pool.papers)} papers (ALL passed automated leakage audit).")
     print(f"  Blind arena (safe for offline evaluator): {arena}")
@@ -647,15 +677,11 @@ def _run_blind_cohort_pipeline(
     post_stage_b_sanity: dict[str, Any] | None = None,
     codex_reasoning_effort: str | None = None,
     token_mode: str = DEFAULT_TOKEN_MODE,
+    unfinished: UnfinishedReview | None = None,
 ) -> tuple[TechnicalDossier, Any, list[tuple[str, TechnicalDossier, Any]], DirectPairwiseResult | None]:
     """Run blind Stage A + Stage B + Stage C over (candidate + K reference peers)."""
-    import secrets as _secrets
-
-    all_raw_items: list[tuple[bool, RawPaper, Path | None]] = [(True, cand, cand_path)]
-    for r in refs:
-        all_raw_items.append((False, r, Path(r.source_path) if r.source_path else None))
-    _rng_blind = _secrets.SystemRandom()
-    _rng_blind.shuffle(all_raw_items)
+    paths = {r.paper_id: Path(r.source_path) if r.source_path else None for r in refs}
+    paths[cand.paper_id] = cand_path
 
     evaluators_by_spec: dict[str, BaseOfflineEvaluator] = {}
     for m_spec in models_to_run:
@@ -665,6 +691,8 @@ def _run_blind_cohort_pipeline(
             evaluators_by_spec[m_spec] = create_evaluator(m_spec, reasoning_effort=codex_reasoning_effort)
         else:
             evaluators_by_spec[m_spec] = create_evaluator(m_spec)
+        if unfinished is not None:
+            evaluators_by_spec[m_spec].unfinished = True
 
     want_vision = use_vision and cand_path.suffix.lower() == ".pdf"
     eff_vision = want_vision and any(
@@ -692,25 +720,24 @@ def _run_blind_cohort_pipeline(
     progress.emit_stage(
         "blinding",
         "running",
-        f"{stage_prefix}Blinding and auditing {len(all_raw_items)} papers",
-        total=len(all_raw_items),
+        f"{stage_prefix}Blinding and auditing {len(paths)} papers",
+        total=len(paths),
         unit="papers",
     )
     blind_by_pid: dict[str, str] = {}
     slot_by_pid: dict[str, int] = {}
     visibility_by_pid: dict[str, dict[str, Any]] = {}
-    for slot_idx, (_, raw_p, _) in enumerate(all_raw_items, start=1):
-        bp = blind_paper(
-            raw_p,
-            f"Paper_{slot_idx:02d}",
-            max_body_chars=eff_max_chars,
-            include_title=False,
-            strict=True,
-            preserve_technical_appendix=is_v41,
-        )
-        blind_by_pid[raw_p.paper_id] = bp.blind_text
-        slot_by_pid[raw_p.paper_id] = slot_idx
-        visibility_by_pid[raw_p.paper_id] = bp.visibility
+    pool = create_sealed_pool(
+        cand, refs, max_body_chars=eff_max_chars, preserve_technical_appendix=is_v41,
+        unfinished=unfinished,
+    )
+    if unfinished is not None:
+        _print_mask_audit(unfinished.audit)
+    for slot_idx, bp in enumerate(pool.papers, start=1):
+        pid = pool.key_map[bp.anon_id]["paper_id"]
+        blind_by_pid[pid] = bp.blind_text
+        slot_by_pid[pid] = slot_idx
+        visibility_by_pid[pid] = bp.visibility
 
     cand_blind_text = blind_by_pid[cand.paper_id]
     ref_blind_texts = [blind_by_pid[r.paper_id] for r in refs]
@@ -718,9 +745,9 @@ def _run_blind_cohort_pipeline(
     progress.emit_stage(
         "blinding",
         "completed",
-        f"{stage_prefix}Blinded {len(all_raw_items)} papers (leakage audit passed)",
-        completed=len(all_raw_items),
-        total=len(all_raw_items),
+        f"{stage_prefix}Blinded {len(paths)} papers (leakage audit passed)",
+        completed=len(paths),
+        total=len(paths),
         unit="papers",
     )
 
@@ -730,18 +757,25 @@ def _run_blind_cohort_pipeline(
     )
     with tempfile.TemporaryDirectory(prefix="p_accept_montages_") as mdir:
         imgs_by_pid: dict[str, list[str] | None] = {}
-        for _, raw_p, src_p in all_raw_items:
-            slot_idx = slot_by_pid[raw_p.paper_id]
+        for pid, slot_idx in slot_by_pid.items():
+            src_p = paths[pid]
             if eff_vision and src_p is not None and src_p.suffix.lower() == ".pdf" and src_p.exists():
-                m_paths = render_blind_page_montages(
-                    src_p, Path(mdir) / f"doc_{slot_idx:02d}", max_montages=eff_max_montages
-                )
-                imgs_by_pid[raw_p.paper_id] = [str(mp) for mp in m_paths]
+                doc_dir = Path(mdir) / f"doc_{slot_idx:02d}"
+                if unfinished is not None:
+                    m_paths = render_blind_schematics(src_p, doc_dir, max_figures=eff_max_montages)
+                else:
+                    m_paths = render_blind_page_montages(src_p, doc_dir, max_montages=eff_max_montages)
+                imgs_by_pid[pid] = [str(mp) for mp in m_paths] or None
             else:
-                imgs_by_pid[raw_p.paper_id] = None
+                imgs_by_pid[pid] = None
 
         cand_imgs = imgs_by_pid[cand.paper_id]
         ref_imgs_list = [imgs_by_pid[r.paper_id] for r in refs]
+        if unfinished is not None:
+            unfinished.audit["schematics"] = {
+                "candidate": len(cand_imgs or []),
+                "peers": sum(len(images or []) for images in ref_imgs_list),
+            }
 
         dim_mode = (
             ("KV-cached 6-dim aspect forks (1-perm clarity/veto)" if dim_perm_limits else "KV-cached 6-dim aspect forks")
@@ -781,6 +815,8 @@ def _run_blind_cohort_pipeline(
                 dim_perm_limits=dim_perm_limits,
             )
             per_model_results.append((m_spec, c_dos, r_res))
+            if unfinished is not None and any(d.vision_used for d in [c_dos, *r_dossiers]):
+                unfinished.audit["vision_used"] = True
             if not primary_ref_dossiers:
                 primary_ref_dossiers = r_dossiers
 
@@ -1419,6 +1455,7 @@ def _auto_fetch_ref_year(venue: str, requested_year: int) -> int:
 
 def cmd_evaluate(args: argparse.Namespace) -> int:
     try:
+        unfinished = _unfinished_review(args)
         args = _resolve_reference_args(args)
     except ValueError as exc:
         print(exc, file=sys.stderr)
@@ -1496,6 +1533,16 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
 
     cand_path = Path(args.candidate)
     cand = _load_candidate(cand_path)
+    if unfinished is not None:
+        # Fail before downloading a cohort when the manuscript has no usable
+        # placeholders. Recompute with the equalized budget during blinding.
+        preview = blind_paper(cand, "Paper_00", max_body_chars=max_chars, preserve_technical_appendix=True)
+        try:
+            unfinished.target_for(result_coverage(preview.blind_text))
+        except MaskingError as exc:
+            print(exc, file=sys.stderr)
+            return 2
+        print("[Unfinished] Conditional peer ranking only. Vision limited to eligible method diagrams.")
     ref_selection = getattr(args, "ref_selection", "topic_matched")
     prior_yr = int(getattr(args, "ref_year", None) or ((args.year - 1) if args.year else 2025))
     required_k = max(min_k_req, eff_k) if not override_reason else max(3, eff_k)
@@ -1508,7 +1555,8 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     if pinned_limit is None and (not args.refs_dir or args.comparison_preset):
         pinned_limit = lookup_venue_page_limit(args.venue, year=args.year)
     cand_main_pages = cand.metadata.get("main_body_pages") if cand_path.suffix.lower() == ".pdf" else None
-    if pinned_limit is not None and cand_main_pages is not None and int(cand_main_pages) < int(pinned_limit) - 2:
+    short_draft = pinned_limit is not None and cand_main_pages is not None and int(cand_main_pages) < int(pinned_limit) - 2
+    if short_draft and unfinished is None:
         progress.emit_stage("preflight", "failed", f"Main-body pages {cand_main_pages} below limit {pinned_limit - 2}")
         return _emit_page_limit_reject(
             args=args,
@@ -1667,26 +1715,29 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         if m_info["tier"] == "unverified":
             print(f"[0/4] Sanity Check notice: {m_info['reason']}.")
 
-    default_w = DEFAULT_WEIGHTS_V41_LW_JSON
-    weights_path = Path(args.weights) if args.weights else default_w
-    if not weights_path.exists():
-        print(f"Calibration weights not found at {weights_path}. Run calibration first.", file=sys.stderr)
-        return 1
-    if getattr(args, "pairwise_weights", None) and not Path(args.pairwise_weights).exists():
-        print(f"Pairwise calibration weights not found at {args.pairwise_weights}.", file=sys.stderr)
-        return 1
-    cal = load_calibrator(weights_path)
-    if not override_reason and (
-        isinstance(cal, MonotoneBordaCalibrator) or tuple(cal.feature_names) != V41_FEATURE_COLUMNS
-    ):
-        print(
-            "Disabled review route: non-v4_1 listwise calibrator requires explicit '--allow-nonstandard-protocol' approval.",
-            file=sys.stderr,
-        )
-        return 2
-    yaml_pi, noise_v, n_rev = lookup_venue_params(args.venue, year=args.year, warn=args.accept_rate is None)
-    pi_v = float(args.accept_rate) if args.accept_rate is not None else yaml_pi
-    if getattr(args, "no_noise_scaling", False):
+    if unfinished is None:
+        default_w = DEFAULT_WEIGHTS_V41_LW_JSON
+        weights_path = Path(args.weights) if args.weights else default_w
+        if not weights_path.exists():
+            print(f"Calibration weights not found at {weights_path}. Run calibration first.", file=sys.stderr)
+            return 1
+        if getattr(args, "pairwise_weights", None) and not Path(args.pairwise_weights).exists():
+            print(f"Pairwise calibration weights not found at {args.pairwise_weights}.", file=sys.stderr)
+            return 1
+        cal = load_calibrator(weights_path)
+        if not override_reason and (
+            isinstance(cal, MonotoneBordaCalibrator) or tuple(cal.feature_names) != V41_FEATURE_COLUMNS
+        ):
+            print(
+                "Disabled review route: non-v4_1 listwise calibrator requires explicit '--allow-nonstandard-protocol' approval.",
+                file=sys.stderr,
+            )
+            return 2
+        yaml_pi, noise_v, n_rev = lookup_venue_params(args.venue, year=args.year, warn=args.accept_rate is None)
+        pi_v = float(args.accept_rate) if args.accept_rate is not None else yaml_pi
+        if getattr(args, "no_noise_scaling", False):
+            noise_v, n_rev = None, None
+    else:
         noise_v, n_rev = None, None
 
     is_host_subagent_run = any(_is_host_subagent_spec(m) for m in models_to_run)
@@ -1738,7 +1789,12 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
             post_stage_b_sanity=sanity_ctx,
             codex_reasoning_effort=getattr(args, "codex_reasoning_effort", None),
             token_mode=token_mode,
+            unfinished=unfinished,
         )
+    except MaskingError as exc:
+        progress.emit_stage("blinding", "failed", str(exc))
+        print(exc, file=sys.stderr)
+        return 2
     except SubagentTasksPending as pending:
         return _handle_pending_subagent(pending)
     except _SanityGateBlocked as blocked_exc:
@@ -1755,25 +1811,29 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         )
         return 2
 
-    progress.emit_stage("stage_d", "running", "Computing calibrated P(Accept) and positioning verdict")
-    cal_pred, recency_offset = _score_stage_d(
-        cal,
-        primary_rank=primary_rank,
-        per_model_results=per_model_results,
-        pairwise_res=pairwise_res,
-        pi_v=pi_v,
-        noise_v=noise_v,
-        n_rev=n_rev,
-        n_refs=len(refs),
-        args=args,
-        prompt_ver=prompt_ver,
-        ref_year=prior_yr,
-    )
-    progress.emit_stage(
-        "stage_d",
-        "completed",
-        f"P(Accept) = {float(cal_pred.get('p_accept', 0.0)) * 100:.1f}%",
-    )
+    if unfinished is None:
+        progress.emit_stage("stage_d", "running", "Computing calibrated P(Accept) and positioning verdict")
+        cal_pred, recency_offset = _score_stage_d(
+            cal,
+            primary_rank=primary_rank,
+            per_model_results=per_model_results,
+            pairwise_res=pairwise_res,
+            pi_v=pi_v,
+            noise_v=noise_v,
+            n_rev=n_rev,
+            n_refs=len(refs),
+            args=args,
+            prompt_ver=prompt_ver,
+            ref_year=prior_yr,
+        )
+        progress.emit_stage(
+            "stage_d",
+            "completed",
+            f"P(Accept) = {float(cal_pred.get('p_accept', 0.0)) * 100:.1f}%",
+        )
+    else:
+        progress.emit_stage("stage_d", "skipped", "Unfinished comparison has no calibrated probability")
+        cal_pred = {"status": "not_calibrated", "reason": "unfinished"}
 
     actual_vision_used = bool(
         use_vision
@@ -1825,7 +1885,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         independent_dims=use_indep,
         pairwise=pairwise_res is not None,
         bidirectional_pairwise=bool(pairwise_res is not None and not getattr(args, "no_swap_pairwise", False)),
-        noise_scaling=not getattr(args, "no_noise_scaling", False),
+        noise_scaling=unfinished is None and not getattr(args, "no_noise_scaling", False),
         blinding_audit_passed=True,
         pool_audit=pool_audit,
         offline_isolation_mode="host_subagent" if is_host_subagent_run else "hard_sandbox",
@@ -1834,32 +1894,46 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     )
 
     protocol_receipt["ref_venue"] = args.ref_venue
-    try:
-        oral_comparison = _run_stage2_oral_cohort(
-            args=args,
-            cand=cand,
-            cand_path=cand_path,
-            stage1_refs=refs,
-            refs_dir=refs_dir,
-            prior_yr=prior_yr,
-            cal_pred=cal_pred,
-            models_to_run=models_to_run,
-            use_v2=use_v2,
-            prompt_ver=prompt_ver,
-            max_chars=max_chars,
-            use_vision=use_vision,
-            use_indep=use_indep,
-            use_pairwise=use_pairwise,
-            use_bidir=use_bidir,
-            workers=workers,
-            ckpt=ckpt,
-            recency_offset=recency_offset,
-        )
-    except SubagentTasksPending as pending:
-        return _handle_pending_subagent(pending)
-    if cal_pred.get("calibrator_type") != "monotone_borda":
-        cal_pred["positioning"] = apply_stage2_strong_accept_gate(
-            cal_pred["positioning"], oral_comparison
+    if unfinished is None:
+        try:
+            oral_comparison = _run_stage2_oral_cohort(
+                args=args,
+                cand=cand,
+                cand_path=cand_path,
+                stage1_refs=refs,
+                refs_dir=refs_dir,
+                prior_yr=prior_yr,
+                cal_pred=cal_pred,
+                models_to_run=models_to_run,
+                use_v2=use_v2,
+                prompt_ver=prompt_ver,
+                max_chars=max_chars,
+                use_vision=use_vision,
+                use_indep=use_indep,
+                use_pairwise=use_pairwise,
+                use_bidir=use_bidir,
+                workers=workers,
+                ckpt=ckpt,
+                recency_offset=recency_offset,
+            )
+        except SubagentTasksPending as pending:
+            return _handle_pending_subagent(pending)
+        if cal_pred.get("calibrator_type") != "monotone_borda":
+            cal_pred["positioning"] = apply_stage2_strong_accept_gate(
+                cal_pred["positioning"], oral_comparison
+            )
+    else:
+        progress.emit_stage("stage_2", "skipped", "No acceptance threshold for unfinished comparisons")
+        oral_comparison = {"status": "unfinished"}
+        if short_draft:
+            unfinished.audit["warnings"].append(
+                f"Short draft ({cand_main_pages} main pages, venue limit {pinned_limit}). "
+                "Check length before the completed review."
+            )
+        protocol_receipt["unfinished"] = unfinished.audit
+        protocol_receipt["vision"] = unfinished.audit.get("vision_used", False)
+        protocol_receipt["status_label"] = (
+            "UNFINISHED COMPARISON" if protocol_receipt["compliant"] else "UNFINISHED COMPARISON WITH OVERRIDE"
         )
 
     display_title = cand.title.strip() if (cand.title and cand.title.strip()) else cand_path.name
@@ -1902,6 +1976,8 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         "dossier": report_dossier,
         "oral_comparison": oral_comparison,
     }
+    if unfinished is not None:
+        payload["review_mode"] = "unfinished"
     if pairwise_res is not None:
         payload["pairwise"] = pairwise_res.to_dict()
     if len(per_model_results) > 1:
@@ -2325,6 +2401,8 @@ def cmd_wizard(args: argparse.Namespace) -> int:
     out_p = input("7. Output report path (default: ./p_accept_report.pdf): ").strip() or "./p_accept_report.pdf"
     ns = argparse.Namespace(
         ref_venue=ref_venue,
+        unfinished=getattr(args, "unfinished", False),
+        mask_ratio=getattr(args, "mask_ratio", None),
         candidate=cand,
         refs_dir=str(refs_dir) if refs_dir else None,
         oral_refs_dir=None,
@@ -2412,6 +2490,25 @@ def _accept_rate(value: str) -> float:
     return rate
 
 
+def _add_unfinished_args(parser: argparse.ArgumentParser) -> None:
+    def ratio(value: str) -> float:
+        result = float(value)
+        if not 0 < result <= 1:
+            raise argparse.ArgumentTypeError("expected a fraction in (0, 1]")
+        return result
+
+    parser.add_argument(
+        "--unfinished", action="store_true",
+        help="Treat all papers as unfinished. Match XX coverage, keep only method diagrams, "
+             "and compare ranks without forecasting acceptance.",
+    )
+    parser.add_argument(
+        "--mask-ratio", type=ratio, metavar="FRACTION",
+        help="Override the fraction of peer result values hidden with --unfinished "
+             "(0 < fraction <= 1, default estimated from visible draft XX values).",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="p-accept", description="Blind peer-anchored calibrated paper acceptance estimator")
     sub = p.add_subparsers(dest="command", required=True)
@@ -2455,9 +2552,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_blind.add_argument("--max-chars", type=int, default=70000)
     p_blind.add_argument("--out-dir", required=True, help="Output directory for blind papers")
     p_blind.add_argument("--sealed-dir", default=None, help="Directory for sealed identity map")
+    p_blind.add_argument("--seed", type=int, default=42, help="Result masking seed (blind IDs remain random)")
+    _add_unfinished_args(p_blind)
     p_blind.set_defaults(func=cmd_blind)
 
     p_eval = sub.add_parser("evaluate", help="Run full blind peer-anchored evaluation & calibrated P(Accept)")
+    _add_unfinished_args(p_eval)
     p_eval.add_argument("--candidate", required=True, help="Path to candidate PDF or Markdown")
     p_eval.add_argument("--refs-dir", default=None, help="Directory of accepted reference PDFs (if omitted, auto-fetches via presets, OpenAlex, or arXiv!)")
     p_eval.add_argument("--oral-refs-dir", default=None, help="Optional local folder of top-tier Oral/Award PDFs for Stage 2 standing (defaults to <refs-dir>/oral or preset auto-fetch)")
@@ -2588,6 +2688,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.set_defaults(func=cmd_calibrate)
 
     p_wiz = sub.add_parser("wizard", help="Interactive terminal wizard for guided P-Accept evaluation")
+    _add_unfinished_args(p_wiz)
     p_wiz.set_defaults(func=cmd_wizard)
 
     p_skill = sub.add_parser("install-skill", help="Install the P-Accept Agent Skill for Codex, Claude, Gemini/Antigravity, or Cursor")

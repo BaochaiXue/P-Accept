@@ -114,6 +114,8 @@ def _config_payload(ctx: Any) -> dict[str, Any]:
     return {
         "version": __version__,
         "defaults": {
+            "unfinished": False,
+            "mask_ratio": None,
             "token_mode": DEFAULT_TOKEN_MODE,
             "k": STANDARD_MIN_K,
             "min_k": MIN_MODE_K,
@@ -329,6 +331,13 @@ def _handle_post_api(handler: Any, ctx: Any, path: str, qs: dict[str, list[str]]
     return _handle_post_dynamic(handler, ctx, path)
 
 
+def _unfinished_flag(body: dict[str, Any]) -> bool:
+    unfinished = body.get("unfinished", False)
+    if not isinstance(unfinished, bool):
+        raise GuiError(400, "INVALID_FIELD", "unfinished must be a boolean", field="unfinished")
+    return unfinished
+
+
 def _handle_post_dynamic(handler: Any, ctx: Any, path: str) -> bool:
     if m := _RE_FILE_PAGE_CHECK.match(path):
         rec = ctx.files.get_record(_validate_id(m.group(1), "file_id"))
@@ -342,7 +351,9 @@ def _handle_post_dynamic(handler: Any, ctx: Any, path: str) -> bool:
             raise GuiError(400, "INVALID_FIELD", "year must be an integer", field="year")
         if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
             raise GuiError(400, "INVALID_FIELD", "main_page_limit must be a positive integer", field="main_page_limit")
-        handler.send_json(200, ctx.pdf.page_check(rec["path"], venue=venue.strip(), year=year, main_page_limit=limit))
+        handler.send_json(200, ctx.pdf.page_check(
+            rec["path"], venue=venue.strip(), year=year, main_page_limit=limit, unfinished=_unfinished_flag(body)
+        ))
         return True
     if m := _RE_FILE_BLIND_PREVIEW.match(path):
         file_id = _validate_id(m.group(1), "file_id")
@@ -350,7 +361,9 @@ def _handle_post_dynamic(handler: Any, ctx: Any, path: str) -> bool:
         max_montages = body.get("max_montages", 2)
         if isinstance(max_montages, bool) or not isinstance(max_montages, int) or not (1 <= max_montages <= 4):
             raise GuiError(400, "INVALID_FIELD", "max_montages must be in [1, 4]", field="max_montages")
-        handler.send_json(200, ctx.files.generate_blind_preview(file_id, max_montages=max_montages))
+        handler.send_json(200, ctx.files.generate_blind_preview(
+            file_id, max_montages=max_montages, unfinished=_unfinished_flag(body)
+        ))
         return True
     if m := _RE_JOB_CANCEL.match(path):
         _read_json_body(handler)

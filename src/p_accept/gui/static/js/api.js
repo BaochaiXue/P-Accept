@@ -120,8 +120,10 @@ export const api = {
     `/api/files/${encodeURIComponent(fileId)}/pages/${encodeURIComponent(String(pageNum))}?width=${encodeURIComponent(String(width))}`,
   pageCheck: (fileId, payload) =>
     request(`/api/files/${encodeURIComponent(fileId)}/page-check`, { method: "POST", body: payload }),
-  blindPreview: (fileId) =>
-    request(`/api/files/${encodeURIComponent(fileId)}/blind-preview`, { method: "POST", body: {} }),
+  blindPreview: (fileId, unfinished = false) =>
+    request(`/api/files/${encodeURIComponent(fileId)}/blind-preview`, {
+      method: "POST", body: { unfinished, max_montages: unfinished ? 3 : 2 },
+    }),
   startJob: (evalReq) => request("/api/jobs", { method: "POST", body: evalReq }),
   listJobs: () => request("/api/jobs"),
   getJob: (jobId) => request(`/api/jobs/${encodeURIComponent(jobId)}`),

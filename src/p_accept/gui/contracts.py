@@ -161,6 +161,8 @@ class EvaluationRequest:
     allow_nonstandard_protocol: str | None = None
     allow_weak_model: str | None = None
     ref_venue: str | None = None
+    unfinished: bool = False
+    mask_ratio: float | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "EvaluationRequest":
@@ -192,6 +194,14 @@ class EvaluationRequest:
         if alpha is None:
             raise GuiError(400, "INVALID_FIELD", "pairwise_alpha must be a number", field="pairwise_alpha")
 
+        unfinished = _opt_bool(raw, "unfinished", False)
+        mask_ratio = _opt_float(raw, "mask_ratio", (0.0, 1.0))
+        if mask_ratio is not None:
+            if not unfinished:
+                raise GuiError(400, "INVALID_FIELD", "mask_ratio requires unfinished mode", field="mask_ratio")
+            if mask_ratio == 0:
+                raise GuiError(400, "INVALID_FIELD", "mask_ratio must be in (0, 1]", field="mask_ratio")
+
         venue = _require_str(raw, "venue")
         year = _opt_int(raw, "year", (1990, 2100))
         ref_venue = _opt_str(raw, "ref_venue")
@@ -215,6 +225,8 @@ class EvaluationRequest:
             accept_rate=_opt_float(raw, "accept_rate", (0.0, 1.0), strict=True),
             main_page_limit=_opt_int(raw, "main_page_limit", (1, 100)),
             token_mode=_choice(raw, "token_mode", TOKEN_MODES, "save"),
+            unfinished=unfinished,
+            mask_ratio=mask_ratio,
             k=_opt_int(raw, "k", (1, 50)),
             permutations=_opt_int(raw, "permutations", (1, 20)),
             model=_require_str(raw, "model") if "model" in raw else "auto",
@@ -240,6 +252,15 @@ class EvaluationRequest:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    def unfinished_args(self) -> list[str]:
+        """Keep the preflight preview, subprocess and host handoff in sync."""
+        if not self.unfinished:
+            return []
+        args = ["--unfinished"]
+        if self.mask_ratio is not None:
+            args.extend(["--mask-ratio", str(self.mask_ratio)])
+        return args
 
 
 @dataclass(frozen=True)

@@ -355,8 +355,15 @@ def test_evaluation_request_strict_validation() -> None:
     req = EvaluationRequest.from_dict({"candidate_id": "f_abc", "venue": "ICLR", "year": 2027})
     assert req.token_mode == "save"
     assert req.to_dict()["venue"] == "ICLR"
+    assert not req.unfinished and req.unfinished_args() == []
+    draft = {**req.to_dict(), "unfinished": True}
+    assert EvaluationRequest.from_dict(draft).unfinished_args() == ["--unfinished"]
+    assert EvaluationRequest.from_dict({**draft, "mask_ratio": 1}).mask_ratio == 1
 
     for bad_payload in (
+        {**draft, "unfinished": "true"},
+        {**req.to_dict(), "mask_ratio": 0.5},
+        *({**draft, "mask_ratio": bad} for bad in [False, 0, -0.2, 1.1, float("nan")]),
         {"candidate_id": "f_abc", "venue": "ICLR", "unknown_field": 1},
         {"candidate_id": "f_abc", "venue": "ICLR", "autoresearch": True},
         {"candidate_id": "f_abc", "venue": "ICLR", "accept_rate": 1.5},
@@ -495,6 +502,48 @@ def test_preflight_standard_nonstandard_and_weak_model_gate(gui_env: dict[str, A
     )
     assert status == 200
     assert weak_ok["requires_weak_override"] is False
+
+
+def test_unfinished_preview_and_job_arguments(gui_env: dict[str, Any]) -> None:
+    from p_accept.gui.contracts import EvaluationRequest
+    from p_accept.gui.runner import build_evaluate_argv
+
+    client = gui_env["client"]
+    _, cfg = client.get_json("/api/config")
+    candidate_id = cfg["prefill"]["candidate_id"]
+    req = {
+        "candidate_id": candidate_id, "venue": "ICLR", "year": 2027,
+        "model": "host-subagent", "main_page_limit": 10, "unfinished": True,
+    }
+    status, err = client.post_json("/api/preflight-check", req)
+    assert status == 400 and err["error"]["code"] == "MASK_RATIO_REQUIRED"
+    with pymupdf.open(gui_env["candidate"]) as doc:
+        page = doc[1]
+        page.insert_text((72, 410), "Results\nAccuracy reached XX% compared to 83.5%.")
+        page.draw_rect((90, 480, 510, 640), fill=(0.3, 0.4, 0.5))
+        page.insert_text((120, 520), "Encoder")
+        page.insert_text((90, 665), "Figure 1. Overview of the architecture.")
+        doc.saveIncr()
+    status, pre = client.post_json("/api/preflight-check", req)
+    assert status == 200 and not pre["requires_protocol_override"]
+    assert pre["effective_oral_k"] == 0
+    assert pre["page_check"]["status"] == "warn" and not pre["page_check"]["will_reject"]
+    assert "--unfinished" in pre["cli_preview"] and "--mask-ratio" not in pre["cli_preview"]
+    assert pre["result_coverage"]["placeholders"] == 1
+    status, preview = client.post_json(f"/api/files/{candidate_id}/blind-preview", {"unfinished": True})
+    assert status == 200 and len(preview["montage_ids"]) == 1
+    image = gui_env["ctx"].files.get_record(preview["montage_ids"][0])["path"]
+    assert image.parent.name == "schematics"
+    assert preview["result_coverage"] == pre["result_coverage"]
+    req["mask_ratio"] = 0.45
+    status, pre = client.post_json("/api/preflight-check", req)
+    assert status == 200
+    job_paths = {key: gui_env["workspace"] / key for key in ("report_pdf", "subagent_dir", "cache_file")}
+    argv = build_evaluate_argv(EvaluationRequest.from_dict(req), files=gui_env["ctx"].files, job_paths=job_paths)
+    for cmd in (argv, pre["cli_preview"]):
+        assert "--unfinished" in cmd
+        assert cmd[cmd.index("--mask-ratio") + 1] == "0.45"
+        assert "--no-vision" not in cmd
 
 
 def test_peers_search_page_check_and_blind_preview(gui_env: dict[str, Any]) -> None:
